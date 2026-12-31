@@ -20,19 +20,42 @@ interface NativeWhatsAppBridge {
 }
 
 export interface IncomingNativeMessage {
+  eventType?: 'message' | 'history' | 'revoke' | 'edit';
+  msgId?: string;
+  targetMsgId?: string;
+  direction?: 'in' | 'out';
   name: string;
   phone: string;
   jid?: string;
   body: string;
   mediaUrl?: string;
   mediaType?: string;
+  mediaName?: string;
+  mediaMime?: string;
+  isHistory?: boolean;
   source: 'whatsmeow' | 'notification';
   timestamp: number;
 }
 
+const LAST_SEQ_KEY = 'mss_native_last_seq';
 let cachedEngineUrl = DEFAULT_ENGINE_URL;
 let cachedEngineReady = false;
-let lastInboxSeq = 0;
+let lastInboxSeq = (() => {
+  try {
+    return Number(localStorage.getItem(LAST_SEQ_KEY) || 0) || 0;
+  } catch {
+    return 0;
+  }
+})();
+
+function saveLastInboxSeq(seq: number) {
+  lastInboxSeq = seq;
+  try {
+    localStorage.setItem(LAST_SEQ_KEY, String(seq));
+  } catch {
+    // ignore
+  }
+}
 
 export function isNativeAndroid(): boolean {
   if (typeof window === 'undefined') return false;
@@ -246,7 +269,7 @@ export async function sendNativeWhatsAppMessage(opts: {
   jid?: string;
   contactName?: string;
   text: string;
-}): Promise<{ delivered: boolean; channel: string; error?: string }> {
+}): Promise<{ delivered: boolean; channel: string; error?: string; msgId?: string }> {
   if (!isNativeAndroid()) {
     return { delivered: false, channel: 'web' };
   }
@@ -266,7 +289,7 @@ export async function sendNativeWhatsAppMessage(opts: {
       });
       const data = await res.json().catch(() => ({}));
       if (data?.delivered) {
-        return { delivered: true, channel: 'whatsmeow' };
+        return { delivered: true, channel: 'whatsmeow', msgId: data?.id || '' };
       }
     } catch {
       // fall through to Notification RemoteInput
@@ -297,6 +320,7 @@ export function startNativeIncomingBridge(onMessage: (msg: IncomingNativeMessage
   if (!isNativeAndroid()) return () => {};
 
   let stopped = false;
+  let polling = false;
   let listenerHandle: { remove: () => void } | null = null;
   const plugin = getPlugin();
 
@@ -306,6 +330,8 @@ export function startNativeIncomingBridge(onMessage: (msg: IncomingNativeMessage
       plugin.addListener('whatsappNotificationMessage', (ev) => {
         if (stopped || !ev?.body) return;
         onMessage({
+          eventType: 'message',
+          direction: 'in',
           name: ev.contact || ev.phone || 'زبونة',
           phone: ev.phone || '',
           body: ev.body,
@@ -321,49 +347,71 @@ export function startNativeIncomingBridge(onMessage: (msg: IncomingNativeMessage
       .catch(() => {});
   }
 
-  // 2) Poll embedded whatsmeow inbox + drain any buffered background notifications
+  // 2) Poll embedded whatsmeow archive queue + drain any buffered background events
   async function tick() {
-    if (stopped) return;
-    if (plugin?.getPendingNotificationMessages) {
-      try {
-        const res = await plugin.getPendingNotificationMessages();
-        for (const ev of res?.messages || []) {
-          if (!ev?.body) continue;
-          await onMessage({
-            name: ev.contact || ev.phone || 'زبونة',
-            phone: ev.phone || '',
-            body: ev.body,
-            source: 'notification',
-            timestamp: ev.timestamp || Date.now(),
-          });
-        }
-      } catch {
-        // ignore
-      }
-    }
-
+    if (stopped || polling) return;
+    polling = true;
     try {
-      const res = await fetch(`${cachedEngineUrl}/wa/inbox?since=${lastInboxSeq}`);
-      if (res.ok) {
-        const data = await res.json();
-        for (const m of data?.messages || []) {
-          if (typeof m.seq === 'number' && m.seq > lastInboxSeq) {
-            lastInboxSeq = m.seq;
+      if (plugin?.getPendingNotificationMessages) {
+        try {
+          const res = await plugin.getPendingNotificationMessages();
+          for (const ev of res?.messages || []) {
+            if (!ev?.body) continue;
+            await onMessage({
+              eventType: 'message',
+              direction: 'in',
+              name: ev.contact || ev.phone || 'زبونة',
+              phone: ev.phone || '',
+              body: ev.body,
+              source: 'notification',
+              timestamp: ev.timestamp || Date.now(),
+            });
           }
-          await onMessage({
-            name: m.name || m.phone || 'زبونة',
-            phone: m.phone || '',
-            jid: m.jid || '',
-            body: m.body || (m.mediaUrl ? '[صورة منتج]' : ''),
-            mediaUrl: m.mediaUrl || '',
-            mediaType: m.mediaType || 'text',
-            source: 'whatsmeow',
-            timestamp: m.timestamp || Date.now(),
-          });
+        } catch {
+          // ignore
         }
       }
-    } catch {
-      // engine not yet connected
+
+      for (let page = 0; page < 10 && !stopped; page++) {
+        try {
+          const res = await fetch(`${cachedEngineUrl}/wa/inbox?since=${lastInboxSeq}&limit=200`);
+          if (!res.ok) break;
+          const data = await res.json();
+          if (typeof data?.maxSeq === 'number' && data.maxSeq < lastInboxSeq) {
+            saveLastInboxSeq(0);
+            continue;
+          }
+          const list = data?.messages || [];
+          if (list.length === 0) break;
+          for (const m of list) {
+            await onMessage({
+              eventType: m.eventType || 'message',
+              msgId: m.msgId || '',
+              targetMsgId: m.targetMsgId || '',
+              direction: m.direction || 'in',
+              name: m.name || m.phone || 'زبونة',
+              phone: m.phone || '',
+              jid: m.jid || '',
+              body: m.body || (m.mediaUrl ? '[صورة منتج]' : ''),
+              mediaUrl: m.mediaUrl || '',
+              mediaType: m.mediaType || 'text',
+              mediaName: m.mediaName || '',
+              mediaMime: m.mediaMime || '',
+              isHistory: Boolean(m.isHistory),
+              source: 'whatsmeow',
+              timestamp: m.timestamp || Date.now(),
+            });
+            if (typeof m.seq === 'number' && m.seq > lastInboxSeq) {
+              saveLastInboxSeq(m.seq);
+            }
+          }
+          if (!data?.hasMore) break;
+        } catch {
+          break;
+        }
+      }
+    } finally {
+      polling = false;
     }
   }
 

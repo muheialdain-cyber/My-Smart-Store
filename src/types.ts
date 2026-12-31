@@ -73,7 +73,7 @@ export interface Customer {
   phone: string;
   jid: string;
   name: string;
-  bag_number: number;
+  bag_number: number | null;
   city: string;
   notes: string;
   ai_enabled: number;
@@ -82,6 +82,9 @@ export interface Customer {
   last_message?: string;
   last_message_at?: string;
   draft_count?: number;
+  deleted_count?: number;
+  media_count?: number;
+  total_messages?: number;
   items?: OrderItem[];
   payments?: Payment[];
   totals?: CustomerTotals;
@@ -94,13 +97,32 @@ export interface ChatMessage {
   body: string;
   media_url: string;
   media_type: string;
+  media_name?: string;
+  media_mime?: string;
+  wa_msg_id?: string;
+  wa_timestamp?: number;
+  is_deleted_remote?: number;
+  deleted_at?: string;
+  is_edited?: number;
+  original_body?: string;
+  edit_history_json?: string;
+  is_history?: number;
   ai_analysis_json: string;
   status: 'received' | 'sent' | 'draft' | 'rejected';
   is_ai: number;
   created_at: string;
   customer_name?: string;
   customer_phone?: string;
-  bag_number?: number;
+  bag_number?: number | null;
+}
+
+export interface ArchiveStats {
+  chatsCount: number;
+  totalMessages: number;
+  mediaCount: number;
+  deletedPreservedCount: number;
+  editedCount: number;
+  historyCount: number;
 }
 
 export interface CatalogItem {

@@ -18,6 +18,7 @@ import {
   sendNativeWhatsAppMessage,
   IncomingNativeMessage,
 } from './nativeWhatsApp';
+import { parseWhatsAppExportText } from './utils/whatsappExportParser';
 
 const STORAGE_KEY = 'my_smart_store_v2';
 
@@ -32,8 +33,15 @@ interface DemoState {
   messages: ChatMessage[];
 }
 
-function nowStr() {
-  return new Date().toISOString().replace('T', ' ').slice(0, 19);
+function nowStr(tsMs?: number) {
+  const d = tsMs && tsMs > 0 ? new Date(tsMs) : new Date();
+  if (Number.isNaN(d.getTime())) return new Date().toISOString().replace('T', ' ').slice(0, 19);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function nextBagNum(st: DemoState) {
+  return Math.max(0, ...st.customers.map((x) => Number(x.bag_number || 0))) + 1;
 }
 
 function createInitialState(): DemoState {
@@ -194,10 +202,17 @@ async function readBody(options: RequestInit): Promise<Record<string, any>> {
       if (typeof v === 'string') {
         obj[k] = v;
       } else if (v instanceof File && v.size > 0) {
-        const dataUrl = await fileToCompressedDataUrl(v);
-        if (dataUrl) {
-          obj.image_url = dataUrl;
-          obj.media_url = dataUrl;
+        obj.media_name = v.name;
+        obj.media_mime = v.type || '';
+        if (v.name.toLowerCase().endsWith('.txt') || v.type === 'text/plain') {
+          obj.file_text = await v.text();
+        }
+        if (v.size <= 3 * 1024 * 1024) {
+          const dataUrl = await fileToCompressedDataUrl(v);
+          if (dataUrl) {
+            obj.image_url = dataUrl;
+            obj.media_url = dataUrl;
+          }
         }
       }
     }
@@ -212,25 +227,66 @@ async function readBody(options: RequestInit): Promise<Record<string, any>> {
 
 export async function ingestIncomingPhoneMessage(incoming: IncomingNativeMessage): Promise<boolean> {
   const st = loadState();
+  const evType = incoming.eventType || 'message';
+
+  // 1) Handle remote Delete-for-Everyone without deleting from local archive!
+  if (evType === 'revoke' && incoming.targetMsgId) {
+    const target = st.messages.find((m) => m.wa_msg_id === incoming.targetMsgId);
+    if (target && !target.is_deleted_remote) {
+      target.is_deleted_remote = 1;
+      target.deleted_at = nowStr();
+      saveState(st);
+      return true;
+    }
+    return false;
+  }
+
+  // 2) Handle remote Edit while preserving original text & edit history!
+  if (evType === 'edit' && incoming.targetMsgId) {
+    const target = st.messages.find((m) => m.wa_msg_id === incoming.targetMsgId);
+    const newText = String(incoming.body || '').trim();
+    if (target && newText && target.body !== newText) {
+      let history: Array<{ body: string; edited_at: string }> = [];
+      try {
+        if (target.edit_history_json) history = JSON.parse(target.edit_history_json);
+      } catch {
+        history = [];
+      }
+      history.push({ body: target.body, edited_at: nowStr() });
+      if (!target.original_body) target.original_body = target.body;
+      target.body = newText;
+      target.is_edited = 1;
+      target.edit_history_json = JSON.stringify(history);
+      saveState(st);
+      return true;
+    }
+    return false;
+  }
+
   const cleanPhone = String(incoming.phone || '').replace(/\D+/g, '');
   const displayName = (incoming.name || cleanPhone || 'زبونة').trim();
   const text = String(incoming.body || '').trim();
   if (!text && !incoming.mediaUrl) return false;
 
+  // Deduplicate by WhatsApp message ID if available
+  if (incoming.msgId && st.messages.some((m) => m.wa_msg_id === incoming.msgId)) {
+    return false;
+  }
+
   let c = st.customers.find(
     (x) =>
       (cleanPhone && x.phone === cleanPhone) ||
       (incoming.jid && x.jid === incoming.jid) ||
-      x.name.trim().toLowerCase() === displayName.toLowerCase()
+      (!cleanPhone && x.name.trim().toLowerCase() === displayName.toLowerCase())
   );
 
   if (!c) {
-    const bag = Math.max(0, ...st.customers.map((x) => x.bag_number)) + 1;
+    const bag = nextBagNum(st);
     c = {
       id: ++st.nextId,
       phone: cleanPhone || displayName,
       jid: incoming.jid || (cleanPhone ? `${cleanPhone}@s.whatsapp.net` : ''),
-      name: displayName,
+      name: displayName || `زبونة #${bag}`,
       bag_number: bag,
       city: '',
       notes: '',
@@ -240,30 +296,59 @@ export async function ingestIncomingPhoneMessage(incoming: IncomingNativeMessage
     };
     st.customers.push(c);
   } else {
-    if (incoming.jid && !c.jid) c.jid = incoming.jid;
+    if (incoming.jid && (!c.jid || (c.jid.endsWith('@lid') && incoming.jid.endsWith('@s.whatsapp.net')))) {
+      c.jid = incoming.jid;
+    }
     if (cleanPhone && (!c.phone || !/^\d+$/.test(c.phone))) c.phone = cleanPhone;
+    if (displayName && displayName !== cleanPhone && (c.name.startsWith('زبونة #') || c.name === c.phone)) {
+      c.name = displayName;
+    }
     c.updated_at = nowStr();
   }
 
-  // Avoid duplicate ingestion of identical back-to-back messages
-  const recent = st.messages.filter((m) => m.customer_id === c!.id && m.direction === 'in');
-  const lastIn = recent[recent.length - 1];
-  if (lastIn && lastIn.body === (text || '[صورة منتج]') && lastIn.media_url === (incoming.mediaUrl || '')) {
-    return false;
+  const dir = incoming.direction || 'in';
+  const msgCreatedAt = nowStr(incoming.timestamp);
+
+  // Fallback deduplication when no msgId
+  if (!incoming.msgId) {
+    const recent = st.messages.filter((m) => m.customer_id === c!.id && m.direction === dir);
+    const lastIn = recent[recent.length - 1];
+    if (lastIn && lastIn.body === (text || '[صورة منتج]') && lastIn.media_url === (incoming.mediaUrl || '')) {
+      return false;
+    }
   }
 
   st.messages.push({
     id: ++st.nextId,
     customer_id: c.id,
-    direction: 'in',
+    direction: dir,
     body: text || '[صورة منتج]',
     media_url: incoming.mediaUrl || '',
     media_type: incoming.mediaType || (incoming.mediaUrl ? 'image' : 'text'),
+    media_name: incoming.mediaName || '',
+    media_mime: incoming.mediaMime || '',
+    wa_msg_id: incoming.msgId || '',
+    wa_timestamp: incoming.timestamp || Date.now(),
+    is_history: incoming.isHistory || evType === 'history' ? 1 : 0,
     ai_analysis_json: '',
-    status: 'received',
+    status: dir === 'out' ? 'sent' : 'received',
     is_ai: 0,
-    created_at: nowStr(),
+    created_at: msgCreatedAt,
   });
+
+  // Outgoing message or historical sync message: archive only, pause AI if live manual reply
+  if (dir === 'out') {
+    if (!incoming.isHistory && evType !== 'history') {
+      c.ai_enabled = 0;
+    }
+    saveState(st);
+    return true;
+  }
+
+  if (incoming.isHistory || evType === 'history') {
+    saveState(st);
+    return true;
+  }
 
   if (st.settings.bot_mode !== 'manual' && c.ai_enabled) {
     const rate = Number(st.settings.sar_to_yer_rate || 530);
@@ -384,6 +469,7 @@ export async function ingestIncomingPhoneMessage(incoming: IncomingNativeMessage
 
     const isAuto = st.settings.bot_mode === 'auto' && !analysisObj.needs_red_price;
     let delivered = false;
+    let sentWaId = '';
     if (isAuto) {
       const del = await sendNativeWhatsAppMessage({
         phone: c.phone,
@@ -392,6 +478,7 @@ export async function ingestIncomingPhoneMessage(incoming: IncomingNativeMessage
         text: reply,
       });
       delivered = del.delivered;
+      sentWaId = del.msgId || '';
     }
 
     st.messages.push({
@@ -401,6 +488,8 @@ export async function ingestIncomingPhoneMessage(incoming: IncomingNativeMessage
       body: reply,
       media_url: '',
       media_type: 'text',
+      wa_msg_id: sentWaId,
+      wa_timestamp: Date.now(),
       ai_analysis_json: JSON.stringify(analysisObj),
       status: isAuto && delivered ? 'sent' : 'draft',
       is_ai: 1,
@@ -546,26 +635,156 @@ export async function handleDemoRequest(url: string, options: RequestInit = {}):
     };
   }
 
+  if (pathname === '/api/archive/stats') {
+    const activeMsgs = st.messages.filter((m) => m.status !== 'rejected');
+    return {
+      chatsCount: st.customers.length,
+      totalMessages: activeMsgs.length,
+      mediaCount: activeMsgs.filter((m) => Boolean(m.media_url) || (m.media_type && m.media_type !== 'text')).length,
+      deletedPreservedCount: activeMsgs.filter((m) => Boolean(m.is_deleted_remote)).length,
+      editedCount: activeMsgs.filter((m) => Boolean(m.is_edited)).length,
+      historyCount: activeMsgs.filter((m) => Boolean(m.is_history)).length,
+    };
+  }
+
   if (pathname === '/api/chats') {
-    return st.customers.map((c) => {
-      const msgs = st.messages.filter((m) => m.customer_id === c.id);
-      const last = msgs[msgs.length - 1];
-      return {
-        ...c,
-        last_message: last?.body || '',
-        last_message_at: last?.created_at || c.updated_at,
-        draft_count: msgs.filter((m) => m.status === 'draft').length,
-      };
-    });
+    const q = (params.get('q') || '').trim().toLowerCase();
+    const filter = (params.get('filter') || 'all').trim();
+    const enriched = st.customers
+      .map((c) => {
+        const msgs = st.messages
+          .filter((m) => m.customer_id === c.id && m.status !== 'rejected')
+          .sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id - b.id);
+        const last = msgs[msgs.length - 1];
+        return {
+          ...c,
+          last_message: last?.body || '',
+          last_message_at: last?.created_at || c.updated_at,
+          draft_count: msgs.filter((m) => m.status === 'draft').length,
+          deleted_count: msgs.filter((m) => Boolean(m.is_deleted_remote)).length,
+          media_count: msgs.filter((m) => Boolean(m.media_url) || (m.media_type && m.media_type !== 'text')).length,
+          total_messages: msgs.length,
+          _msgs: msgs,
+        };
+      })
+      .filter((c) => {
+        if (filter === 'drafts' && !c.draft_count) return false;
+        if (filter === 'deleted' && !c.deleted_count) return false;
+        if (filter === 'media' && !c.media_count) return false;
+        if (q) {
+          const hitMeta =
+            c.name.toLowerCase().includes(q) ||
+            c.phone.toLowerCase().includes(q) ||
+            String(c.bag_number || '').includes(q);
+          const hitMsg = c._msgs.some(
+            (m) =>
+              m.body.toLowerCase().includes(q) ||
+              (m.original_body || '').toLowerCase().includes(q) ||
+              (m.media_name || '').toLowerCase().includes(q)
+          );
+          if (!hitMeta && !hitMsg) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => (b.last_message_at || '').localeCompare(a.last_message_at || ''));
+
+    return enriched.map(({ _msgs, ...rest }) => rest);
   }
 
   const chatMsgsMatch = pathname.match(/^\/api\/chats\/(\d+)\/messages$/);
   if (chatMsgsMatch) {
     const cid = Number(chatMsgsMatch[1]);
+    const q = (params.get('q') || '').trim().toLowerCase();
+    const msgs = st.messages
+      .filter((m) => {
+        if (m.customer_id !== cid) return false;
+        if (!q) return true;
+        return (
+          m.body.toLowerCase().includes(q) ||
+          (m.original_body || '').toLowerCase().includes(q) ||
+          (m.media_name || '').toLowerCase().includes(q)
+        );
+      })
+      .sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id - b.id);
     return {
       customer: customerSummary(st, cid),
-      messages: st.messages.filter((m) => m.customer_id === cid),
+      messages: msgs,
     };
+  }
+
+  if (pathname === '/api/chats/import' && method === 'POST') {
+    const rawText = String(body.file_text || body.rawText || '');
+    if (!rawText.trim()) throw new Error('الملف أو نص المحادثة فارغ');
+    const ownerName = String(body.ownerName || '').trim();
+    const parsed = parseWhatsAppExportText(rawText, ownerName);
+
+    if (body.previewOnly === 'true' || body.previewOnly === true) {
+      return {
+        ok: true,
+        preview: true,
+        senders: parsed.senders,
+        totalCount: parsed.messages.length,
+        sample: parsed.messages.slice(0, 5),
+      };
+    }
+
+    const contactNameInput = String(body.name || '').trim();
+    const phoneInput = String(body.phone || '').replace(/\D+/g, '');
+    const inferredContactSender = parsed.senders.find(
+      (s) => !ownerName || !s.name.toLowerCase().includes(ownerName.toLowerCase())
+    )?.name;
+    const finalName = contactNameInput || inferredContactSender || 'محادثة مستوردة';
+    const finalPhone = phoneInput || `import_${Date.now()}`;
+
+    let c = st.customers.find(
+      (x) => (phoneInput && x.phone === phoneInput) || (!phoneInput && x.name.toLowerCase() === finalName.toLowerCase())
+    );
+    if (!c) {
+      const bag = nextBagNum(st);
+      c = {
+        id: ++st.nextId,
+        phone: finalPhone,
+        jid: phoneInput ? `${phoneInput}@s.whatsapp.net` : '',
+        name: finalName,
+        bag_number: bag,
+        city: '',
+        notes: '',
+        ai_enabled: 1,
+        created_at: nowStr(),
+        updated_at: nowStr(),
+      };
+      st.customers.push(c);
+    }
+
+    let importedCount = 0;
+    let skippedCount = 0;
+    for (const m of parsed.messages) {
+      const dup = st.messages.some(
+        (ex) => ex.customer_id === c!.id && ex.direction === m.direction && ex.body === m.body && ex.created_at === m.createdAt
+      );
+      if (dup) {
+        skippedCount++;
+        continue;
+      }
+      st.messages.push({
+        id: ++st.nextId,
+        customer_id: c.id,
+        direction: m.direction,
+        body: m.body,
+        media_url: '',
+        media_type: m.mediaType,
+        media_name: m.mediaName,
+        is_history: 1,
+        ai_analysis_json: '',
+        status: m.direction === 'out' ? 'sent' : 'received',
+        is_ai: 0,
+        created_at: m.createdAt,
+      });
+      importedCount++;
+    }
+    c.updated_at = nowStr();
+    saveState(st);
+    return { ok: true, importedCount, skippedCount, senders: parsed.senders, customer: c };
   }
 
   const chatSendMatch = pathname.match(/^\/api\/chats\/(\d+)\/send$/);
@@ -573,9 +792,10 @@ export async function handleDemoRequest(url: string, options: RequestInit = {}):
     const cid = Number(chatSendMatch[1]);
     const cust = st.customers.find((x) => x.id === cid);
     const text = String(body.body || '');
-    const delivery = onAndroid && cust
-      ? await sendNativeWhatsAppMessage({ phone: cust.phone, jid: cust.jid, contactName: cust.name, text })
-      : { delivered: false, channel: 'direct_launch' };
+    const delivery: { delivered: boolean; channel: string; msgId?: string } =
+      onAndroid && cust
+        ? await sendNativeWhatsAppMessage({ phone: cust.phone, jid: cust.jid, contactName: cust.name, text })
+        : { delivered: false, channel: 'direct_launch' };
     const msg: ChatMessage = {
       id: ++st.nextId,
       customer_id: cid,
@@ -583,6 +803,8 @@ export async function handleDemoRequest(url: string, options: RequestInit = {}):
       body: text,
       media_url: '',
       media_type: 'text',
+      wa_msg_id: delivery.msgId || '',
+      wa_timestamp: Date.now(),
       ai_analysis_json: '',
       status: 'sent',
       is_ai: 0,
@@ -596,7 +818,7 @@ export async function handleDemoRequest(url: string, options: RequestInit = {}):
   if (pathname === '/api/whatsapp/simulate' && method === 'POST') {
     let c = st.customers.find((x) => x.phone === body.phone || x.name === body.name);
     if (!c) {
-      const bag = Math.max(0, ...st.customers.map((x) => x.bag_number)) + 1;
+      const bag = nextBagNum(st);
       c = {
         id: ++st.nextId,
         phone: body.phone || `96777000${bag}`,
@@ -612,13 +834,26 @@ export async function handleDemoRequest(url: string, options: RequestInit = {}):
       st.customers.push(c);
     }
     const text = String(body.body || '');
+    const mime = String(body.media_mime || '');
+    const mType =
+      !(body.media_url || body.image_url)
+        ? 'text'
+        : mime.startsWith('audio/')
+        ? 'audio'
+        : mime.startsWith('video/')
+        ? 'video'
+        : mime && !mime.startsWith('image/')
+        ? 'document'
+        : 'image';
     st.messages.push({
       id: ++st.nextId,
       customer_id: c.id,
       direction: 'in',
       body: text || '[صورة منتج]',
       media_url: body.media_url || body.image_url || '',
-      media_type: body.media_url || body.image_url ? 'image' : 'text',
+      media_type: mType,
+      media_name: body.media_name || '',
+      media_mime: mime,
       ai_analysis_json: '',
       status: 'received',
       is_ai: 0,
@@ -663,7 +898,7 @@ export async function handleDemoRequest(url: string, options: RequestInit = {}):
   const msgApprove = pathname.match(/^\/api\/messages\/(\d+)\/approve$/);
   if (msgApprove) {
     const m = st.messages.find((x) => x.id === Number(msgApprove[1]));
-    let delivery = { delivered: false, channel: 'direct_launch' };
+    let delivery: { delivered: boolean; channel: string; msgId?: string } = { delivered: false, channel: 'direct_launch' };
     if (m) {
       if (body.body) m.body = body.body;
       const cust = st.customers.find((x) => x.id === m.customer_id);
@@ -675,6 +910,7 @@ export async function handleDemoRequest(url: string, options: RequestInit = {}):
           text: m.body,
         });
       }
+      if (delivery.msgId) m.wa_msg_id = delivery.msgId;
       m.status = 'sent';
       saveState(st);
     }
@@ -693,7 +929,7 @@ export async function handleDemoRequest(url: string, options: RequestInit = {}):
 
   if (pathname === '/api/customers') {
     if (method === 'POST') {
-      const bag = Math.max(0, ...st.customers.map((x) => x.bag_number)) + 1;
+      const bag = nextBagNum(st);
       const c: Customer = {
         id: ++st.nextId,
         phone: body.phone,

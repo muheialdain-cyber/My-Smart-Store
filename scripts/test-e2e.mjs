@@ -88,7 +88,37 @@ async function run() {
   assert.equal(markSorted.status, 200, 'mark-sorted should succeed');
   assert.equal(markSorted.data.item.status, 'sorted', 'item status should become sorted');
 
-  // 8. Clean up test data so store stays spotless
+  // 8. Phase A: Import exported WhatsApp chat (.txt), search archive, and check archive stats
+  const sampleTxt = [
+    '28/12/2026, 10:15 م - أم سارة: السلام عليكم بكم طقم القدور؟',
+    '28/12/2026, 10:17 م - متجري: أهلاً بكِ السعر 140 ريال سعودي',
+    '28/12/2026, 10:18 م - أم سارة: تمام احجزي واحد لو سمحتي',
+  ].join('\n');
+
+  const importPreview = await api('/api/chats/import', {
+    method: 'POST',
+    body: JSON.stringify({ rawText: sampleTxt, ownerName: 'متجري', previewOnly: true }),
+  });
+  assert.equal(importPreview.status, 200, 'import preview should succeed');
+  assert.equal(importPreview.data.totalCount, 3, 'should detect 3 messages');
+
+  const importRes = await api('/api/chats/import', {
+    method: 'POST',
+    body: JSON.stringify({ rawText: sampleTxt, ownerName: 'متجري', name: 'أم سارة أرشيف', phone: '967771234000' }),
+  });
+  assert.equal(importRes.status, 200, 'chat import should succeed');
+  assert.equal(importRes.data.importedCount, 3, 'should import 3 messages');
+
+  const searchChats = await api('/api/chats?q=' + encodeURIComponent('القدور'));
+  assert.equal(searchChats.status, 200, 'chat search should succeed');
+  assert.ok(searchChats.data.some((c) => c.phone === '967771234000'), 'search by message body should find imported chat');
+
+  const archiveStats = await api('/api/archive/stats');
+  assert.equal(archiveStats.status, 200, 'archive stats should succeed');
+  assert.ok(archiveStats.data.totalMessages >= 3, 'archive stats should count imported messages');
+  assert.ok(archiveStats.data.historyCount >= 3, 'archive stats should count history messages');
+
+  // 9. Clean up test data so store stays spotless
   await api(`/api/order-items/${itemId}`, { method: 'DELETE' });
   await api('/api/store/reset', { method: 'POST' });
 

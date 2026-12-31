@@ -13,8 +13,16 @@ import {
   PlayCircle,
   DollarSign,
   MessageCircle,
+  Search,
+  Archive,
+  FileText,
+  Download,
+  Upload,
+  AlertTriangle,
+  History,
+  Maximize2,
 } from 'lucide-react';
-import { Customer, ChatMessage } from '../types';
+import { Customer, ChatMessage, ArchiveStats } from '../types';
 import { apiFetch, fmtSar, fmtYer, openWhatsAppDirect } from '../api';
 
 interface Props {
@@ -23,12 +31,22 @@ interface Props {
 
 export default function ChatsView({ onGlobalRefresh }: Props) {
   const [chats, setChats] = useState<Customer[]>([]);
+  const [archiveStats, setArchiveStats] = useState<ArchiveStats | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [chatFilter, setChatFilter] = useState<'all' | 'drafts' | 'deleted' | 'media'>('all');
+  const [threadSearch, setThreadSearch] = useState('');
+
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [activeCustomer, setActiveCustomer] = useState<Customer | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [replyText, setReplyText] = useState('');
   const [draftEdits, setDraftEdits] = useState<Record<number, string>>({});
   const [sending, setSending] = useState(false);
+
+  // Expanded original-text history for edited messages
+  const [expandedEdits, setExpandedEdits] = useState<Record<number, boolean>>({});
+  // Full image preview lightbox
+  const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
 
   // Manual incoming message entry state
   const [showSim, setShowSim] = useState(false);
@@ -38,22 +56,42 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
   const [simFile, setSimFile] = useState<File | null>(null);
   const [simLoading, setSimLoading] = useState(false);
 
+  // WhatsApp Export Chat (.txt) import modal
+  const [showImport, setShowImport] = useState(false);
+  const [importFile, setImportFile] = useState<File | null>(null);
+  const [importName, setImportName] = useState('');
+  const [importPhone, setImportPhone] = useState('');
+  const [importOwnerName, setImportOwnerName] = useState('');
+  const [importSenders, setImportSenders] = useState<Array<{ name: string; count: number }>>([]);
+  const [importPreviewCount, setImportPreviewCount] = useState<number | null>(null);
+  const [importLoading, setImportLoading] = useState(false);
+  const [importNotice, setImportNotice] = useState('');
+
   // Inline quick Red Price modal for quoted items
   const [quickRedVal, setQuickRedVal] = useState('');
   const [pricingItemId, setPricingItemId] = useState<number | null>(null);
 
   const endRef = useRef<HTMLDivElement>(null);
 
-  async function loadChats() {
-    const list = await apiFetch<Customer[]>('/api/chats');
+  async function loadChats(q = searchQuery, f = chatFilter) {
+    const qs = new URLSearchParams();
+    if (q.trim()) qs.set('q', q.trim());
+    if (f !== 'all') qs.set('filter', f);
+    const queryStr = qs.toString() ? `?${qs.toString()}` : '';
+    const [list, stats] = await Promise.all([
+      apiFetch<Customer[]>(`/api/chats${queryStr}`),
+      apiFetch<ArchiveStats>('/api/archive/stats'),
+    ]);
     setChats(list);
+    setArchiveStats(stats);
     if (!selectedId && list.length > 0) {
       setSelectedId(list[0].id);
     }
   }
 
-  async function loadThread(id: number) {
-    const data = await apiFetch<{ customer: Customer; messages: ChatMessage[] }>(`/api/chats/${id}/messages`);
+  async function loadThread(id: number, tq = threadSearch) {
+    const qs = tq.trim() ? `?q=${encodeURIComponent(tq.trim())}` : '';
+    const data = await apiFetch<{ customer: Customer; messages: ChatMessage[] }>(`/api/chats/${id}/messages${qs}`);
     setActiveCustomer(data.customer);
     setMessages(data.messages);
     const edits: Record<number, string> = {};
@@ -64,18 +102,20 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
   }
 
   useEffect(() => {
-    loadChats();
-    const t = setInterval(loadChats, 6000);
+    loadChats(searchQuery, chatFilter);
+    const t = setInterval(() => loadChats(searchQuery, chatFilter), 6000);
     return () => clearInterval(t);
-  }, []);
+  }, [searchQuery, chatFilter]);
 
   useEffect(() => {
-    if (selectedId) loadThread(selectedId);
-  }, [selectedId]);
+    if (selectedId) loadThread(selectedId, threadSearch);
+  }, [selectedId, threadSearch]);
 
   useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages.length]);
+    if (!threadSearch.trim()) {
+      endRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
+  }, [messages.length, selectedId]);
 
   async function handleSendManual(e: React.FormEvent) {
     e.preventDefault();
@@ -154,6 +194,56 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
     }
   }
 
+  async function handleImportFileChange(file: File | null) {
+    setImportFile(file);
+    setImportSenders([]);
+    setImportPreviewCount(null);
+    setImportNotice('');
+    if (!file) return;
+    const fd = new FormData();
+    fd.append('file', file);
+    fd.append('previewOnly', 'true');
+    const preview = await apiFetch('/api/chats/import', { method: 'POST', body: fd });
+    setImportSenders(preview.senders || []);
+    setImportPreviewCount(preview.totalCount ?? 0);
+    if (!importName && preview.senders?.length === 1) {
+      setImportName(preview.senders[0].name);
+    }
+  }
+
+  async function handleImportSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!importFile) return;
+    setImportLoading(true);
+    setImportNotice('');
+    try {
+      const fd = new FormData();
+      fd.append('file', importFile);
+      fd.append('name', importName);
+      fd.append('phone', importPhone);
+      fd.append('ownerName', importOwnerName);
+      const res = await apiFetch('/api/chats/import', { method: 'POST', body: fd });
+      setImportNotice(`تم أرشفة ${res.importedCount} رسالة بنجاح (تخطي ${res.skippedCount} مكررة) ✓`);
+      await loadChats();
+      if (res.customer?.id) {
+        setSelectedId(res.customer.id);
+        await loadThread(res.customer.id);
+      }
+      onGlobalRefresh();
+      setTimeout(() => {
+        setShowImport(false);
+        setImportFile(null);
+        setImportSenders([]);
+        setImportPreviewCount(null);
+        setImportNotice('');
+      }, 1200);
+    } catch (err: any) {
+      setImportNotice(err.message || 'تعذر استيراد الملف');
+    } finally {
+      setImportLoading(false);
+    }
+  }
+
   async function handleApplyRedPriceToQuoted(itemId: number, draftMsgId: number) {
     const red = Number(quickRedVal);
     if (!red || red <= 0) return;
@@ -167,16 +257,87 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
     setQuickRedVal('');
   }
 
+  function renderMedia(m: ChatMessage) {
+    if (!m.media_url && (!m.media_type || m.media_type === 'text')) return null;
+
+    if ((m.media_type === 'image' || m.media_type === 'sticker') && m.media_url) {
+      return (
+        <div className="relative group mb-2 inline-block">
+          <img
+            src={m.media_url}
+            alt={m.media_name || 'صورة'}
+            onClick={() => setLightboxUrl(m.media_url)}
+            className={`rounded-xl object-contain border border-slate-200 bg-slate-50 cursor-pointer ${
+              m.media_type === 'sticker' ? 'max-h-32' : 'max-h-56'
+            }`}
+          />
+          <button
+            type="button"
+            onClick={() => setLightboxUrl(m.media_url)}
+            className="absolute bottom-2 left-2 bg-slate-900/70 text-white p-1.5 rounded-lg opacity-80 hover:opacity-100 cursor-pointer"
+            title="تكبير الصورة"
+          >
+            <Maximize2 className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      );
+    }
+
+    if (m.media_type === 'audio' && m.media_url) {
+      return (
+        <div className="mb-2">
+          <audio controls preload="metadata" src={m.media_url} className="w-full max-w-[260px] h-9" />
+        </div>
+      );
+    }
+
+    if (m.media_type === 'video' && m.media_url) {
+      return (
+        <div className="mb-2">
+          <video controls preload="metadata" src={m.media_url} className="rounded-xl max-h-56 w-full bg-black" />
+        </div>
+      );
+    }
+
+    if (m.media_type === 'document' && m.media_url) {
+      return (
+        <a
+          href={m.media_url}
+          download={m.media_name || 'file'}
+          target="_blank"
+          rel="noreferrer"
+          className="mb-2 flex items-center gap-2.5 p-2.5 rounded-xl bg-slate-100/90 hover:bg-slate-200/80 text-slate-800 border border-slate-200 text-xs font-bold"
+        >
+          <FileText className="w-4 h-4 text-rose-600 shrink-0" />
+          <span className="truncate flex-1">{m.media_name || 'مستند مرفق'}</span>
+          <Download className="w-4 h-4 text-slate-500 shrink-0" />
+        </a>
+      );
+    }
+
+    return null;
+  }
+
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl font-extrabold text-slate-900">محادثات الواتساب والبوت الذكي</h1>
+          <h1 className="text-xl font-extrabold text-slate-900">أرشيف محادثات الواتساب والبوت الذكي</h1>
           <p className="text-xs text-slate-500">
-            البوت يقرأ رسائل وصور الزبونات، يسعّر بالسعر الأحمر وكتالوج التجار، ويضيف الطلبات المؤكدة للسلة تلقائياً
+            حفظ وأرشفة كاملة لجميع المحادثات والصور والصوتيات والفيديو والملفات — تبقى محفوظة حتى لو حُذفت أو عُدِّلت في واتساب
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            onClick={() => {
+              setImportNotice('');
+              setShowImport(true);
+            }}
+            className="flex items-center gap-1.5 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 px-3.5 py-2 rounded-xl text-xs font-bold shadow-xs cursor-pointer"
+          >
+            <Upload className="w-4 h-4 text-rose-600" />
+            استيراد محادثة واتساب (.txt)
+          </button>
           <button
             onClick={() => {
               if (activeCustomer) {
@@ -191,7 +352,7 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
             className="flex items-center gap-2 bg-rose-600 hover:bg-rose-700 text-white px-4 py-2 rounded-xl text-xs font-bold shadow-sm cursor-pointer"
           >
             <Plus className="w-4 h-4" />
-            تسجيل رسالة / طلب زبونة
+            تسجيل رسالة / طلب
           </button>
           <button
             onClick={() => {
@@ -206,44 +367,119 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
         </div>
       </div>
 
+      {/* Archive Summary Strip */}
+      {archiveStats && (
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+          <div className="bg-white rounded-xl border border-slate-200/80 px-3.5 py-2.5 flex items-center gap-2.5">
+            <Archive className="w-4 h-4 text-rose-600 shrink-0" />
+            <div>
+              <div className="text-[11px] text-slate-500">إجمالي الرسائل المؤرشفة</div>
+              <div className="text-sm font-extrabold text-slate-900">{archiveStats.totalMessages} رسالة</div>
+            </div>
+          </div>
+          <div className="bg-white rounded-xl border border-slate-200/80 px-3.5 py-2.5 flex items-center gap-2.5">
+            <ImageIcon className="w-4 h-4 text-indigo-600 shrink-0" />
+            <div>
+              <div className="text-[11px] text-slate-500">صور ووسائط وملفات</div>
+              <div className="text-sm font-extrabold text-slate-900">{archiveStats.mediaCount} ملف</div>
+            </div>
+          </div>
+          <div className="bg-white rounded-xl border border-slate-200/80 px-3.5 py-2.5 flex items-center gap-2.5">
+            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+            <div>
+              <div className="text-[11px] text-slate-500">حُذفت من واتساب ومحتفظ بها</div>
+              <div className="text-sm font-extrabold text-amber-700">{archiveStats.deletedPreservedCount} رسالة</div>
+            </div>
+          </div>
+          <div className="bg-white rounded-xl border border-slate-200/80 px-3.5 py-2.5 flex items-center gap-2.5">
+            <History className="w-4 h-4 text-emerald-600 shrink-0" />
+            <div>
+              <div className="text-[11px] text-slate-500">رسائل معدّلة / مستوردة</div>
+              <div className="text-sm font-extrabold text-slate-900">
+                {archiveStats.editedCount} معدّلة • {archiveStats.historyCount} سجل
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Main Chat Container */}
       <div className="grid grid-cols-1 lg:grid-cols-12 bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden min-h-[620px]">
         {/* Customers Chat Sidebar */}
         <div className="lg:col-span-4 border-b lg:border-b-0 lg:border-l border-slate-200 flex flex-col max-h-[660px]">
-          <div className="p-3 border-b border-slate-100 bg-slate-50/60 font-bold text-xs text-slate-600">
-            قائمة المحادثات ({chats.length})
+          <div className="p-3 border-b border-slate-100 bg-slate-50/70 space-y-2">
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                placeholder="بحث في الأرشيف (اسم، رقم، أو نص رسالة)..."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                className="w-full rounded-xl border border-slate-200 bg-white pr-8 pl-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-rose-500"
+              />
+            </div>
+            <div className="flex flex-wrap gap-1">
+              {[
+                { id: 'all', label: `الكل (${chats.length})` },
+                { id: 'drafts', label: 'مسودات' },
+                { id: 'deleted', label: 'محذوفة محفوظة' },
+                { id: 'media', label: 'وسائط' },
+              ].map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => setChatFilter(f.id as any)}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition cursor-pointer ${
+                    chatFilter === f.id ? 'bg-rose-600 text-white' : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-100'
+                  }`}
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
           </div>
           <div className="flex-1 overflow-y-auto custom-scroll divide-y divide-slate-100">
             {chats.length === 0 && (
               <div className="p-8 text-center text-xs text-slate-400">
-                لا توجد محادثات بعد. ستظهر محادثات الزبونات هنا تلقائياً عند ربط واتساب أو تسجيل طلب جديد.
+                لا توجد محادثات مطابقة. ستُؤرشف جميع المحادثات تلقائياً عند ربط واتساب أو استيراد سجل محادثة.
               </div>
             )}
             {chats.map((c) => (
               <button
                 key={c.id}
-                onClick={() => setSelectedId(c.id)}
+                onClick={() => {
+                  setSelectedId(c.id);
+                  setThreadSearch('');
+                }}
                 className={`w-full text-right p-3.5 transition flex items-start gap-3 cursor-pointer ${
                   selectedId === c.id ? 'bg-rose-50/80' : 'hover:bg-slate-50'
                 }`}
               >
                 <div className="w-10 h-10 rounded-full bg-gradient-to-br from-rose-500 to-pink-600 text-white font-bold text-sm flex items-center justify-center shrink-0">
-                  #{c.bag_number}
+                  {c.bag_number ? `#${c.bag_number}` : '💬'}
                 </div>
                 <div className="flex-1 min-w-0">
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-bold text-sm text-slate-900 truncate">{c.name}</span>
-                    {Number(c.draft_count || 0) > 0 && (
-                      <span className="bg-amber-100 text-amber-800 text-[10px] font-extrabold px-2 py-0.5 rounded-full shrink-0">
-                        {c.draft_count} مسودة
-                      </span>
-                    )}
+                    <div className="flex items-center gap-1 shrink-0">
+                      {Number(c.deleted_count || 0) > 0 && (
+                        <span className="bg-red-100 text-red-700 text-[10px] font-extrabold px-1.5 py-0.5 rounded-full" title="رسائل محذوفة من واتساب ومحتفظ بها">
+                          🗑️ {c.deleted_count}
+                        </span>
+                      )}
+                      {Number(c.draft_count || 0) > 0 && (
+                        <span className="bg-amber-100 text-amber-800 text-[10px] font-extrabold px-2 py-0.5 rounded-full">
+                          {c.draft_count} مسودة
+                        </span>
+                      )}
+                    </div>
                   </div>
                   <div className="text-xs text-slate-500 truncate mt-0.5">
                     {c.last_message || c.phone}
                   </div>
                   <div className="flex items-center gap-2 mt-1 text-[10px] text-slate-400">
                     <span>{c.phone}</span>
+                    {Number(c.total_messages || 0) > 0 && <span>• {c.total_messages} رسالة</span>}
                     {!c.ai_enabled && <span className="text-amber-600 font-bold">• البوت متوقف</span>}
                   </div>
                 </div>
@@ -261,53 +497,67 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
           ) : (
             <>
               {/* Chat Header */}
-              <div className="p-3.5 bg-white border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-3">
-                  <div className="w-10 h-10 rounded-full bg-rose-100 text-rose-700 font-extrabold flex items-center justify-center">
-                    #{activeCustomer.bag_number}
-                  </div>
-                  <div>
-                    <div className="font-bold text-slate-900 text-sm">{activeCustomer.name}</div>
-                    <div className="text-xs text-slate-500">
-                      {activeCustomer.phone} • السلة: {activeCustomer.totals?.confirmed_count || 0} قطع • المتبقي:{' '}
-                      <strong className="text-rose-600">
-                        {fmtSar(activeCustomer.totals?.remaining_sar)} ({fmtYer(activeCustomer.totals?.remaining_yer)})
-                      </strong>
+              <div className="p-3.5 bg-white border-b border-slate-200 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-3">
+                    <div className="w-10 h-10 rounded-full bg-rose-100 text-rose-700 font-extrabold flex items-center justify-center">
+                      {activeCustomer.bag_number ? `#${activeCustomer.bag_number}` : '💬'}
                     </div>
+                    <div>
+                      <div className="font-bold text-slate-900 text-sm">{activeCustomer.name}</div>
+                      <div className="text-xs text-slate-500">
+                        {activeCustomer.phone} • السلة: {activeCustomer.totals?.confirmed_count || 0} قطع • المتبقي:{' '}
+                        <strong className="text-rose-600">
+                          {fmtSar(activeCustomer.totals?.remaining_sar)} ({fmtYer(activeCustomer.totals?.remaining_yer)})
+                        </strong>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    {activeCustomer.phone && !activeCustomer.phone.startsWith('import_') && (
+                      <button
+                        type="button"
+                        onClick={() => openWhatsAppDirect(activeCustomer.phone, '')}
+                        className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white transition cursor-pointer"
+                      >
+                        <MessageCircle className="w-4 h-4" />
+                        فتح في واتساب
+                      </button>
+                    )}
+                    <button
+                      onClick={toggleCustomerAi}
+                      className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
+                        activeCustomer.ai_enabled
+                          ? 'bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100'
+                          : 'bg-amber-50 text-amber-700 border border-amber-200 hover:bg-amber-100'
+                      }`}
+                    >
+                      {activeCustomer.ai_enabled ? (
+                        <>
+                          <PauseCircle className="w-4 h-4" />
+                          البوت مفعّل (اضغطي للإيقاف)
+                        </>
+                      ) : (
+                        <>
+                          <PlayCircle className="w-4 h-4" />
+                          البوت متوقف (تدخل يدوي)
+                        </>
+                      )}
+                    </button>
                   </div>
                 </div>
 
-                <div className="flex items-center gap-2">
-                  {activeCustomer.phone && (
-                    <button
-                      type="button"
-                      onClick={() => openWhatsAppDirect(activeCustomer.phone, '')}
-                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white transition cursor-pointer"
-                    >
-                      <MessageCircle className="w-4 h-4" />
-                      فتح في واتساب
-                    </button>
-                  )}
-                  <button
-                    onClick={toggleCustomerAi}
-                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
-                      activeCustomer.ai_enabled
-                        ? 'bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100'
-                        : 'bg-amber-50 text-amber-700 border border-amber-200 hover:bg-amber-100'
-                    }`}
-                  >
-                    {activeCustomer.ai_enabled ? (
-                      <>
-                        <PauseCircle className="w-4 h-4" />
-                        البوت مفعّل (اضغطي للإيقاف)
-                      </>
-                    ) : (
-                      <>
-                        <PlayCircle className="w-4 h-4" />
-                        البوت متوقف (تدخل يدوي)
-                      </>
-                    )}
-                  </button>
+                {/* Search inside this thread */}
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    placeholder="بحث داخل رسائل هذه المحادثة..."
+                    value={threadSearch}
+                    onChange={(e) => setThreadSearch(e.target.value)}
+                    className="w-full rounded-xl border border-slate-200 bg-slate-50 pr-8 pl-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-rose-500"
+                  />
                 </div>
               </div>
 
@@ -316,6 +566,8 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
                 {messages.map((m) => {
                   const isIn = m.direction === 'in';
                   const isDraft = m.status === 'draft';
+                  const isRevoked = Boolean(m.is_deleted_remote);
+                  const isEdited = Boolean(m.is_edited);
                   let parsedAnalysis: any = null;
                   try {
                     if (m.ai_analysis_json) parsedAnalysis = JSON.parse(m.ai_analysis_json);
@@ -329,28 +581,36 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
                     <div key={m.id} className={`flex ${isIn ? 'justify-start' : 'justify-end'}`}>
                       <div
                         className={`max-w-[85%] rounded-2xl p-3.5 shadow-sm ${
-                          isIn
+                          isRevoked
+                            ? isIn
+                              ? 'bg-red-50 text-slate-800 rounded-tr-none border-2 border-red-200'
+                              : 'bg-emerald-700 text-white rounded-tl-none border-2 border-red-300'
+                            : isIn
                             ? 'bg-white text-slate-800 rounded-tr-none border border-slate-200/80'
                             : isDraft
                             ? 'bg-amber-50 text-slate-800 border-2 border-amber-300 rounded-tl-none w-full max-w-[90%]'
                             : 'bg-emerald-600 text-white rounded-tl-none'
                         }`}
                       >
-                        <div className="flex items-center gap-1.5 text-[11px] mb-1 opacity-75">
+                        <div className="flex flex-wrap items-center gap-1.5 text-[11px] mb-1 opacity-85">
                           {isIn ? <User className="w-3 h-3" /> : m.is_ai ? <Bot className="w-3 h-3" /> : <ShoppingBag className="w-3 h-3" />}
                           <span className="font-bold">
                             {isIn ? activeCustomer.name : isDraft ? 'مسودة رد ذكي (بانتظار موافقتك)' : m.is_ai ? 'البوت الذكي' : 'أنتِ'}
                           </span>
-                          <span>• {m.created_at?.slice(11, 16)}</span>
+                          <span>• {m.created_at?.slice(0, 16)}</span>
+                          {Boolean(m.is_history) && (
+                            <span className="px-1.5 py-0.2 rounded bg-black/10 text-[10px]">أرشيف</span>
+                          )}
                         </div>
 
-                        {m.media_url && (
-                          <img
-                            src={m.media_url}
-                            alt="صورة المنتج"
-                            className="rounded-xl max-h-56 object-contain mb-2 border border-slate-200 bg-slate-50"
-                          />
+                        {isRevoked && (
+                          <div className="mb-1.5 px-2 py-1 rounded-lg bg-red-600 text-white text-[10px] font-extrabold inline-flex items-center gap-1">
+                            <AlertTriangle className="w-3 h-3" />
+                            حُذفت من واتساب — محفوظة بالأرشيف ({m.deleted_at?.slice(0, 16) || 'مؤرشفة'})
+                          </div>
                         )}
+
+                        {renderMedia(m)}
 
                         {isDraft ? (
                           <div className="space-y-2.5">
@@ -407,7 +667,27 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
                             </div>
                           </div>
                         ) : (
-                          <div className="text-sm whitespace-pre-line leading-relaxed">{m.body}</div>
+                          <>
+                            <div className="text-sm whitespace-pre-line leading-relaxed">{m.body}</div>
+                            {isEdited && m.original_body && (
+                              <div className="mt-1.5 pt-1.5 border-t border-black/10 text-[11px]">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExpandedEdits((prev) => ({ ...prev, [m.id]: !prev[m.id] }))
+                                  }
+                                  className="underline font-bold opacity-85 hover:opacity-100 cursor-pointer"
+                                >
+                                  {expandedEdits[m.id] ? 'إخفاء النص الأصلي ▴' : '✏️ عُدّلت الرسالة — عرض النص الأصلي ▾'}
+                                </button>
+                                {expandedEdits[m.id] && (
+                                  <div className="mt-1 p-2 rounded-lg bg-black/10 text-xs whitespace-pre-line">
+                                    <strong>الأصل:</strong> {m.original_body}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </>
                         )}
                       </div>
                     </div>
@@ -438,6 +718,125 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
           )}
         </div>
       </div>
+
+      {/* Image Lightbox Modal */}
+      {lightboxUrl && (
+        <div
+          onClick={() => setLightboxUrl(null)}
+          className="fixed inset-0 bg-slate-900/80 z-50 flex items-center justify-center p-4"
+        >
+          <div className="relative max-w-3xl max-h-[90vh]">
+            <button
+              type="button"
+              onClick={() => setLightboxUrl(null)}
+              className="absolute -top-3 -left-3 bg-white text-slate-900 p-2 rounded-full shadow-lg cursor-pointer"
+            >
+              <X className="w-5 h-5" />
+            </button>
+            <img src={lightboxUrl} alt="معاينة كاملة" className="max-h-[85vh] rounded-2xl shadow-2xl bg-white" />
+          </div>
+        </div>
+      )}
+
+      {/* Import Exported WhatsApp Chat (.txt) Modal */}
+      {showImport && (
+        <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs z-50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="font-extrabold text-slate-900">استيراد محادثة واتساب محفوظة (.txt)</h3>
+              <button onClick={() => setShowImport(false)} className="text-slate-400 hover:text-slate-600 cursor-pointer">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-500 leading-relaxed">
+              من واتساب: افتحي أي محادثة ← القائمة (⋮) ← المزيد ← <strong>تصدير الدردشة</strong> ← بدون وسائط، ثم اختاري ملف <code>.txt</code> هنا لأرشفة كل الرسائل والتواريخ داخل البرنامج.
+            </p>
+            <form onSubmit={handleImportSubmit} className="space-y-3">
+              <label className="flex items-center gap-2 border border-dashed border-slate-300 rounded-xl p-3.5 text-xs text-slate-600 hover:bg-slate-50 cursor-pointer">
+                <Upload className="w-4 h-4 text-rose-600 shrink-0" />
+                <span>{importFile ? importFile.name : 'اختاري ملف الدردشة (.txt)...'}</span>
+                <input
+                  type="file"
+                  accept=".txt,text/plain"
+                  className="hidden"
+                  onChange={(e) => handleImportFileChange(e.target.files?.[0] || null)}
+                />
+              </label>
+
+              {importPreviewCount !== null && (
+                <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs space-y-1">
+                  <div className="font-bold text-slate-800">تم العثور على {importPreviewCount} رسالة صالحة للأرشفة</div>
+                  {importSenders.length > 0 && (
+                    <div className="text-slate-600">
+                      المرسلون: {importSenders.map((s) => `${s.name} (${s.count})`).join(' • ')}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-bold text-slate-600 mb-1">اسم جهة الاتصال</label>
+                  <input
+                    placeholder="مثلاً: أم سارة أو تاجر التجميل"
+                    value={importName}
+                    onChange={(e) => setImportName(e.target.value)}
+                    className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-600 mb-1">رقم الواتساب (اختياري)</label>
+                  <input
+                    placeholder="96777..."
+                    value={importPhone}
+                    onChange={(e) => setImportPhone(e.target.value)}
+                    className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-600 mb-1">اسمك في واتساب (لتمييز رسائلك الصادرة)</label>
+                {importSenders.length > 1 ? (
+                  <select
+                    value={importOwnerName}
+                    onChange={(e) => setImportOwnerName(e.target.value)}
+                    className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"
+                  >
+                    <option value="">-- اختاري اسم حسابكِ من القائمة --</option>
+                    {importSenders.map((s) => (
+                      <option key={s.name} value={s.name}>
+                        {s.name} ({s.count} رسالة)
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <input
+                    placeholder="اسم حسابك في واتساب كما يظهر في الملف"
+                    value={importOwnerName}
+                    onChange={(e) => setImportOwnerName(e.target.value)}
+                    className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"
+                  />
+                )}
+              </div>
+
+              {importNotice && (
+                <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-bold">
+                  {importNotice}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={importLoading || !importFile}
+                className="w-full bg-rose-600 hover:bg-rose-700 text-white py-2.5 rounded-xl font-bold text-sm cursor-pointer disabled:opacity-50"
+              >
+                {importLoading ? 'جاري الأرشفة...' : 'أرشفة المحادثة كاملة في البرنامج'}
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
 
       {/* Log New Customer Message / Order Modal */}
       {showSim && (
@@ -486,13 +885,13 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
               </div>
 
               <div>
-                <label className="block text-xs font-bold text-slate-600 mb-1">إرفاق صورة المنتج (اختياري)</label>
+                <label className="block text-xs font-bold text-slate-600 mb-1">إرفاق صورة أو ملف المنتج (اختياري)</label>
                 <label className="flex items-center gap-2 border border-dashed border-slate-300 rounded-xl p-3 text-xs text-slate-600 hover:bg-slate-50 cursor-pointer">
                   <ImageIcon className="w-4 h-4 text-rose-500" />
-                  <span>{simFile ? simFile.name : 'اختاري صورة المنتج...'}</span>
+                  <span>{simFile ? simFile.name : 'اختاري صورة أو ملف...'}</span>
                   <input
                     type="file"
-                    accept="image/*"
+                    accept="image/*,audio/*,video/*,.pdf,.xlsx,.docx,.txt"
                     className="hidden"
                     onChange={(e) => setSimFile(e.target.files?.[0] || null)}
                   />

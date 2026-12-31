@@ -10,6 +10,8 @@ import {
   getSettings,
   updateSettings,
   findOrCreateCustomer,
+  normalizePhone,
+  archiveMessage,
   getActiveBatch,
   getCustomerSummary,
   clearDemoData,
@@ -18,6 +20,7 @@ import {
 import { calculateSheinPricing, buildQuoteReplyAr, buildInvoiceTextAr, formatDualPrice } from './pricing.mjs';
 import { lookupSheinProduct } from './shein.mjs';
 import { whatsappManager } from './whatsapp.mjs';
+import { parseWhatsAppExportText } from './chatParser.mjs';
 
 const app = express();
 app.use(cors());
@@ -179,7 +182,7 @@ app.post('/api/whatsapp/webhook', async (req, res) => {
   }
 });
 
-// Simulate incoming WhatsApp customer message (with optional product photo!)
+// Simulate incoming WhatsApp customer message (with optional product photo or file!)
 app.post('/api/whatsapp/simulate', upload.single('image'), async (req, res) => {
   try {
     const { phone, name, body } = req.body;
@@ -191,12 +194,24 @@ app.post('/api/whatsapp/simulate', upload.single('image'), async (req, res) => {
       name: name || '',
     });
     const mediaUrl = req.file ? `/uploads/${req.file.filename}` : '';
-    const mediaType = req.file ? 'image' : 'text';
+    const mime = req.file?.mimetype || '';
+    const mediaName = req.file?.originalname || '';
+    const mediaType = !req.file
+      ? 'text'
+      : mime.startsWith('image/')
+      ? 'image'
+      : mime.startsWith('audio/')
+      ? 'audio'
+      : mime.startsWith('video/')
+      ? 'video'
+      : 'document';
     const outcome = await whatsappManager.ingestCustomerMessage({
       customer,
       body: body || '',
       mediaUrl,
       mediaType,
+      mediaName,
+      mediaMime: mime,
     });
     res.json({ ok: true, customer, outcome });
   } catch (err) {
@@ -204,29 +219,161 @@ app.post('/api/whatsapp/simulate', upload.single('image'), async (req, res) => {
   }
 });
 
-// ===================== CHATS & MESSAGES =====================
+// ===================== CHATS, FULL ARCHIVE & IMPORT =====================
+const memUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 15 * 1024 * 1024 } });
+
+app.get('/api/archive/stats', (req, res) => {
+  const row = db
+    .prepare(`
+      SELECT
+        COUNT(*) AS totalMessages,
+        SUM(CASE WHEN media_url != '' OR media_type IN ('image','video','audio','document','sticker') THEN 1 ELSE 0 END) AS mediaCount,
+        SUM(CASE WHEN is_deleted_remote = 1 THEN 1 ELSE 0 END) AS deletedPreservedCount,
+        SUM(CASE WHEN is_edited = 1 THEN 1 ELSE 0 END) AS editedCount,
+        SUM(CASE WHEN is_history = 1 THEN 1 ELSE 0 END) AS historyCount
+      FROM messages
+      WHERE status != 'rejected'
+    `)
+    .get();
+  const chatsCount = Number(db.prepare('SELECT COUNT(*) AS c FROM customers').get().c || 0);
+  res.json({
+    chatsCount,
+    totalMessages: Number(row?.totalMessages || 0),
+    mediaCount: Number(row?.mediaCount || 0),
+    deletedPreservedCount: Number(row?.deletedPreservedCount || 0),
+    editedCount: Number(row?.editedCount || 0),
+    historyCount: Number(row?.historyCount || 0),
+  });
+});
+
 app.get('/api/chats', (req, res) => {
+  const q = String(req.query.q || '').trim();
+  const filter = String(req.query.filter || 'all').trim();
+  const whereClauses = ['1=1'];
+  const params = [];
+
+  if (q) {
+    const pattern = `%${q}%`;
+    whereClauses.push(`(
+      LOWER(c.name) LIKE LOWER(?) OR
+      c.phone LIKE ? OR
+      CAST(COALESCE(c.bag_number, '') AS TEXT) LIKE ? OR
+      EXISTS (
+        SELECT 1 FROM messages m
+        WHERE m.customer_id = c.id
+          AND (LOWER(m.body) LIKE LOWER(?) OR LOWER(m.original_body) LIKE LOWER(?) OR LOWER(m.media_name) LIKE LOWER(?))
+      )
+    )`);
+    params.push(pattern, pattern, pattern, pattern, pattern, pattern);
+  }
+
+  if (filter === 'drafts') {
+    whereClauses.push("EXISTS (SELECT 1 FROM messages m WHERE m.customer_id = c.id AND m.status = 'draft')");
+  } else if (filter === 'deleted') {
+    whereClauses.push('EXISTS (SELECT 1 FROM messages m WHERE m.customer_id = c.id AND m.is_deleted_remote = 1)');
+  } else if (filter === 'media') {
+    whereClauses.push("EXISTS (SELECT 1 FROM messages m WHERE m.customer_id = c.id AND (m.media_url != '' OR m.media_type != 'text'))");
+  }
+
   const customers = db
     .prepare(`
       SELECT c.*,
-        (SELECT body FROM messages m WHERE m.customer_id = c.id ORDER BY m.id DESC LIMIT 1) AS last_message,
-        (SELECT created_at FROM messages m WHERE m.customer_id = c.id ORDER BY m.id DESC LIMIT 1) AS last_message_at,
-        (SELECT COUNT(*) FROM messages m WHERE m.customer_id = c.id AND m.status = 'draft') AS draft_count
+        (SELECT body FROM messages m WHERE m.customer_id = c.id AND m.status != 'rejected' ORDER BY m.created_at DESC, m.id DESC LIMIT 1) AS last_message,
+        (SELECT created_at FROM messages m WHERE m.customer_id = c.id AND m.status != 'rejected' ORDER BY m.created_at DESC, m.id DESC LIMIT 1) AS last_message_at,
+        (SELECT COUNT(*) FROM messages m WHERE m.customer_id = c.id AND m.status = 'draft') AS draft_count,
+        (SELECT COUNT(*) FROM messages m WHERE m.customer_id = c.id AND m.is_deleted_remote = 1) AS deleted_count,
+        (SELECT COUNT(*) FROM messages m WHERE m.customer_id = c.id AND (m.media_url != '' OR m.media_type != 'text')) AS media_count,
+        (SELECT COUNT(*) FROM messages m WHERE m.customer_id = c.id AND m.status != 'rejected') AS total_messages
       FROM customers c
+      WHERE ${whereClauses.join(' AND ')}
       ORDER BY COALESCE(last_message_at, c.updated_at) DESC
     `)
-    .all();
+    .all(...params);
   res.json(customers);
 });
 
 app.get('/api/chats/:customerId/messages', (req, res) => {
   const customerId = Number(req.params.customerId);
+  const q = String(req.query.q || '').trim();
   const summary = getCustomerSummary(customerId);
   if (!summary) return res.status(404).json({ error: 'الزبونة غير موجودة' });
-  const messages = db
-    .prepare('SELECT * FROM messages WHERE customer_id = ? ORDER BY id ASC')
-    .all(customerId);
+  let sql = 'SELECT * FROM messages WHERE customer_id = ?';
+  const params = [customerId];
+  if (q) {
+    const pattern = `%${q}%`;
+    sql += ' AND (LOWER(body) LIKE LOWER(?) OR LOWER(original_body) LIKE LOWER(?) OR LOWER(media_name) LIKE LOWER(?))';
+    params.push(pattern, pattern, pattern);
+  }
+  sql += ' ORDER BY created_at ASC, id ASC';
+  const messages = db.prepare(sql).all(...params);
   res.json({ customer: summary, messages });
+});
+
+app.post('/api/chats/import', memUpload.single('file'), (req, res) => {
+  try {
+    const rawText = req.file ? req.file.buffer.toString('utf8') : String(req.body?.rawText || '');
+    if (!rawText.trim()) {
+      return res.status(400).json({ error: 'الملف أو نص المحادثة فارغ' });
+    }
+    const ownerName = String(req.body?.ownerName || '').trim();
+    const parsed = parseWhatsAppExportText(rawText, { ownerName });
+
+    if (req.body?.previewOnly === 'true' || req.body?.previewOnly === true) {
+      return res.json({
+        ok: true,
+        preview: true,
+        senders: parsed.senders,
+        totalCount: parsed.messages.length,
+        sample: parsed.messages.slice(0, 5),
+      });
+    }
+
+    const contactNameInput = String(req.body?.name || '').trim();
+    const phoneInput = normalizePhone(req.body?.phone || '');
+    const inferredContactSender = parsed.senders.find(
+      (s) => !ownerName || !s.name.toLowerCase().includes(ownerName.toLowerCase())
+    )?.name;
+    const finalName = contactNameInput || inferredContactSender || 'محادثة مستوردة';
+    const finalPhone = phoneInput || `import_${Date.now()}`;
+
+    const customer = findOrCreateCustomer({ phone: finalPhone, name: finalName });
+    const dupCheckStmt = db.prepare(
+      'SELECT id FROM messages WHERE customer_id = ? AND direction = ? AND body = ? AND created_at = ? LIMIT 1'
+    );
+
+    let importedCount = 0;
+    let skippedCount = 0;
+    db.exec('BEGIN');
+    try {
+      for (const m of parsed.messages) {
+        const exists = dupCheckStmt.get(customer.id, m.direction, m.body, m.createdAt);
+        if (exists) {
+          skippedCount++;
+          continue;
+        }
+        archiveMessage({
+          customerId: customer.id,
+          direction: m.direction,
+          body: m.body,
+          mediaType: m.mediaType,
+          mediaName: m.mediaName,
+          status: m.direction === 'out' ? 'sent' : 'received',
+          isAi: 0,
+          isHistory: 1,
+          createdAt: m.createdAt,
+        });
+        importedCount++;
+      }
+      db.exec('COMMIT');
+    } catch (e) {
+      db.exec('ROLLBACK');
+      throw e;
+    }
+
+    res.json({ ok: true, importedCount, skippedCount, senders: parsed.senders, customer });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 app.post('/api/chats/:customerId/send', async (req, res) => {

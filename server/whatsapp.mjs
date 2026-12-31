@@ -10,10 +10,77 @@ import makeWASocket, {
   downloadMediaMessage,
   fetchLatestBaileysVersion,
 } from '@whiskeysockets/baileys';
-import { db, WA_AUTH_DIR, UPLOADS_DIR, getSettings, findOrCreateCustomer, normalizePhone } from './db.mjs';
+import {
+  db,
+  WA_AUTH_DIR,
+  UPLOADS_DIR,
+  getSettings,
+  findOrCreateCustomer,
+  normalizePhone,
+  archiveMessage,
+  markMessageRevoked,
+  markMessageEdited,
+  formatLocalDateTime,
+} from './db.mjs';
 import { processCustomerMessage } from './ai.mjs';
 
 const logger = pino({ level: 'silent' });
+
+function unwrapBaileysMessage(raw) {
+  let curr = raw;
+  for (let i = 0; i < 6 && curr; i++) {
+    if (curr.ephemeralMessage?.message) curr = curr.ephemeralMessage.message;
+    else if (curr.viewOnceMessage?.message) curr = curr.viewOnceMessage.message;
+    else if (curr.viewOnceMessageV2?.message) curr = curr.viewOnceMessageV2.message;
+    else if (curr.viewOnceMessageV2Extension?.message) curr = curr.viewOnceMessageV2Extension.message;
+    else if (curr.documentWithCaptionMessage?.message) curr = curr.documentWithCaptionMessage.message;
+    else if (curr.editedMessage?.message) curr = curr.editedMessage.message;
+    else break;
+  }
+  return curr;
+}
+
+function guessExtension(mime = '', fileName = '', fallback = '.bin') {
+  const fromName = fileName ? path.extname(fileName) : '';
+  if (fromName && /^[.a-zA-Z0-9]{2,8}$/.test(fromName)) return fromName.toLowerCase();
+  const m = String(mime || '').toLowerCase();
+  if (m.includes('png')) return '.png';
+  if (m.includes('webp')) return '.webp';
+  if (m.includes('gif')) return '.gif';
+  if (m.includes('jpeg') || m.includes('jpg')) return '.jpg';
+  if (m.includes('mp4')) return '.mp4';
+  if (m.includes('mpeg') || m.includes('mp3')) return '.mp3';
+  if (m.includes('ogg') || m.includes('opus')) return '.ogg';
+  if (m.includes('aac') || m.includes('m4a')) return '.m4a';
+  if (m.includes('pdf')) return '.pdf';
+  if (m.includes('sheet') || m.includes('excel')) return '.xlsx';
+  if (m.includes('word')) return '.docx';
+  if (m.includes('text/plain')) return '.txt';
+  return fallback;
+}
+
+function extractTextOnly(rawContent) {
+  const m = unwrapBaileysMessage(rawContent);
+  if (!m) return '';
+  return (
+    m.conversation ||
+    m.extendedTextMessage?.text ||
+    m.imageMessage?.caption ||
+    m.videoMessage?.caption ||
+    m.documentMessage?.caption ||
+    m.buttonsResponseMessage?.selectedDisplayText ||
+    m.listResponseMessage?.title ||
+    m.templateButtonReplyMessage?.selectedDisplayText ||
+    ''
+  );
+}
+
+function toTimestampMs(rawTs) {
+  if (!rawTs) return Date.now();
+  const n = typeof rawTs === 'object' && typeof rawTs.toNumber === 'function' ? rawTs.toNumber() : Number(rawTs);
+  if (!Number.isFinite(n) || n <= 0) return Date.now();
+  return n < 1e12 ? n * 1000 : n;
+}
 
 class WhatsAppManager {
   constructor() {
@@ -27,6 +94,8 @@ class WhatsAppManager {
     this.shouldReconnect = false;
     this.reconnectAttempts = 0;
     this.recentBotMsgIds = new Set();
+    this.lidToPnMap = new Map();
+    this.contactNamesMap = new Map();
   }
 
   getLanUrls() {
@@ -61,6 +130,40 @@ class WhatsAppManager {
     };
   }
 
+  cacheContacts(contacts = []) {
+    for (const c of contacts || []) {
+      const id = c?.id || '';
+      const lid = c?.lid || '';
+      const pn = c?.phoneNumber || (!id.endsWith('@lid') ? id : '');
+      const name = c?.name || c?.notify || c?.verifiedName || '';
+      if (lid && pn) {
+        this.lidToPnMap.set(lid, pn);
+      }
+      if (name) {
+        if (id) this.contactNamesMap.set(id, name);
+        if (lid) this.contactNamesMap.set(lid, name);
+        if (pn) this.contactNamesMap.set(pn, name);
+      }
+    }
+  }
+
+  resolveContactIdentity(remoteJid, key = {}, fallbackName = '') {
+    let jid = remoteJid || '';
+    if (jid.endsWith('@lid')) {
+      const mapped = key?.senderPn || this.lidToPnMap.get(jid);
+      if (mapped) {
+        jid = mapped.includes('@') ? mapped : `${normalizePhone(mapped)}@s.whatsapp.net`;
+      }
+    }
+    const phone = normalizePhone(jid) || normalizePhone(remoteJid);
+    const name =
+      (fallbackName && fallbackName.trim()) ||
+      this.contactNamesMap.get(jid) ||
+      this.contactNamesMap.get(remoteJid) ||
+      '';
+    return { phone, jid, name };
+  }
+
   async connect({ pairingPhone = '' } = {}) {
     const cleanPairingPhone = normalizePhone(pairingPhone);
     if (cleanPairingPhone && this.status !== 'connected') {
@@ -92,13 +195,19 @@ class WhatsAppManager {
         logger,
         printQRInTerminal: false,
         browser: cleanPairingPhone ? ['Ubuntu', 'Chrome', '20.0.0'] : ['My Smart Store', 'Chrome', '131.0.0'],
-        syncFullHistory: false,
+        syncFullHistory: true,
       });
 
       this.sock = sock;
       let pairingRequested = false;
 
       sock.ev.on('creds.update', saveCreds);
+
+      sock.ev.on('contacts.upsert', (contacts) => this.cacheContacts(contacts));
+      sock.ev.on('contacts.update', (contacts) => this.cacheContacts(contacts));
+      sock.ev.on('chats.phoneNumberShare', ({ lid, jid }) => {
+        if (lid && jid) this.lidToPnMap.set(lid, jid);
+      });
 
       sock.ev.on('connection.update', async (update) => {
         const { connection, lastDisconnect, qr } = update;
@@ -179,13 +288,70 @@ class WhatsAppManager {
       });
 
       sock.ev.on('messages.upsert', async ({ messages, type }) => {
-        if (type !== 'notify') return;
+        const isLive = type === 'notify';
         for (const msg of messages) {
           try {
-            await this.handleIncomingBaileysMessage(msg);
+            await this.handleIncomingBaileysMessage(msg, { isLive });
           } catch (err) {
             console.error('[WhatsApp] Error handling message:', err.message);
           }
+        }
+      });
+
+      sock.ev.on('messages.update', (updates) => {
+        for (const u of updates || []) {
+          try {
+            const msgId = u?.key?.id;
+            if (!msgId) continue;
+            if (u.update?.messageStubType === 1 || u.update?.message === null) {
+              markMessageRevoked(msgId);
+            } else if (u.update?.message) {
+              const edited = extractTextOnly(u.update.message);
+              if (edited) markMessageEdited(msgId, edited);
+            }
+          } catch {
+            // ignore
+          }
+        }
+      });
+
+      sock.ev.on('messages.delete', (del) => {
+        if (del && 'keys' in del && Array.isArray(del.keys)) {
+          for (const k of del.keys) {
+            if (k?.id) markMessageRevoked(k.id);
+          }
+        }
+      });
+
+      sock.ev.on('messaging-history.set', async ({ contacts, chats, messages }) => {
+        try {
+          this.cacheContacts(contacts);
+          for (const ch of chats || []) {
+            if (ch?.id && ch?.name) this.contactNamesMap.set(ch.id, ch.name);
+            if (ch?.lidJid && ch?.pnJid) this.lidToPnMap.set(ch.lidJid, ch.pnJid);
+          }
+          const sorted = [...(messages || [])].sort(
+            (a, b) => toTimestampMs(a.messageTimestamp) - toTimestampMs(b.messageTimestamp)
+          );
+          let mediaDownloaded = 0;
+          const sevenDaysAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
+          for (const msg of sorted) {
+            const tsMs = toTimestampMs(msg.messageTimestamp);
+            const allowMedia = mediaDownloaded < 20 && tsMs >= sevenDaysAgo;
+            try {
+              const res = await this.handleIncomingBaileysMessage(msg, {
+                isLive: false,
+                isHistory: true,
+                downloadMedia: allowMedia,
+              });
+              if (res?.downloadedMedia) mediaDownloaded++;
+            } catch {
+              // skip malformed history item
+            }
+          }
+          console.log(`[WhatsApp] History sync archived ${sorted.length} messages.`);
+        } catch (err) {
+          console.error('[WhatsApp] History sync error:', err.message);
         }
       });
 
@@ -237,81 +403,220 @@ class WhatsAppManager {
     return this.getStatus();
   }
 
-  async handleIncomingBaileysMessage(msg) {
-    if (!msg.message) return;
-    const remoteJid = msg.key.remoteJid || '';
-    // Ignore groups and status broadcasts
-    if (!remoteJid || remoteJid.endsWith('@g.us') || remoteJid === 'status@broadcast') return;
+  async downloadMediaSafe(msg, mediaType, mime = '', originalName = '') {
+    if (!this.sock) return '';
+    try {
+      const buffer = await downloadMediaMessage(
+        msg,
+        'buffer',
+        {},
+        { logger, reuploadRequest: this.sock.updateMediaMessage }
+      );
+      if (!buffer || buffer.length === 0) return '';
+      const fallback =
+        mediaType === 'image'
+          ? '.jpg'
+          : mediaType === 'video'
+          ? '.mp4'
+          : mediaType === 'audio'
+          ? '.ogg'
+          : mediaType === 'sticker'
+          ? '.webp'
+          : '.bin';
+      const ext = guessExtension(mime, originalName, fallback);
+      const fileName = `wa_${Date.now()}_${Math.random().toString(36).slice(2, 7)}${ext}`;
+      fs.writeFileSync(path.join(UPLOADS_DIR, fileName), buffer);
+      return `/uploads/${fileName}`;
+    } catch (err) {
+      console.error(`[WhatsApp] Failed to download ${mediaType}:`, err.message);
+      return '';
+    }
+  }
 
-    // Human handoff detection (WACrew pattern): if the store owner replies manually from phone,
-    // record their reply and pause AI for this chat so the bot never interrupts them.
-    if (msg.key.fromMe) {
-      if (msg.key.id && this.recentBotMsgIds.has(msg.key.id)) {
-        this.recentBotMsgIds.delete(msg.key.id);
-        return;
-      }
-      const unwrappedOwn = msg.message.ephemeralMessage?.message || msg.message.viewOnceMessage?.message || msg.message;
-      const ownText =
-        unwrappedOwn.conversation ||
-        unwrappedOwn.extendedTextMessage?.text ||
-        unwrappedOwn.imageMessage?.caption ||
-        '';
-      if (ownText.trim()) {
-        const cleanPhone = normalizePhone(remoteJid);
-        const existing = db.prepare('SELECT * FROM customers WHERE phone = ?').get(cleanPhone);
-        if (existing) {
-          db.prepare(
-            "INSERT INTO messages (customer_id, direction, body, media_type, status, is_ai) VALUES (?, 'out', ?, 'text', 'sent', 0)"
-          ).run(existing.id, ownText.trim());
-          db.prepare("UPDATE customers SET ai_enabled = 0, updated_at = datetime('now','localtime') WHERE id = ?").run(existing.id);
-        }
-      }
-      return;
+  async handleIncomingBaileysMessage(msg, { isLive = true, isHistory = false, downloadMedia = true } = {}) {
+    if (!msg?.message) return null;
+    const remoteJid = msg.key?.remoteJid || '';
+    if (
+      !remoteJid ||
+      remoteJid.endsWith('@g.us') ||
+      remoteJid === 'status@broadcast' ||
+      remoteJid.endsWith('@newsletter')
+    ) {
+      return null;
     }
 
-    const unwrapped = msg.message.ephemeralMessage?.message || msg.message.viewOnceMessage?.message || msg.message;
-    let body =
-      unwrapped.conversation ||
-      unwrapped.extendedTextMessage?.text ||
-      unwrapped.imageMessage?.caption ||
-      unwrapped.videoMessage?.caption ||
-      '';
+    // Handle protocol messages (remote Delete for Everyone / Message Edit) BEFORE skipping anything
+    const protoMsg = msg.message.protocolMessage || msg.message.editedMessage?.message?.protocolMessage;
+    if (protoMsg) {
+      const targetId = protoMsg.key?.id;
+      if (protoMsg.type === 0 && targetId) {
+        markMessageRevoked(targetId);
+        return { protocol: 'revoke', targetId };
+      }
+      if (protoMsg.type === 14 && targetId) {
+        const editedText = extractTextOnly(protoMsg.editedMessage);
+        if (editedText) markMessageEdited(targetId, editedText);
+        return { protocol: 'edit', targetId };
+      }
+      return null;
+    }
+
+    const unwrapped = unwrapBaileysMessage(msg.message);
+    if (!unwrapped) return null;
+
+    let body = extractTextOnly(unwrapped);
     let mediaUrl = '';
     let mediaType = 'text';
+    let mediaName = '';
+    let mediaMime = '';
+    let downloadedMedia = false;
 
     if (unwrapped.imageMessage) {
       mediaType = 'image';
-      try {
-        const buffer = await downloadMediaMessage(msg, 'buffer', {}, { logger, reuploadRequest: this.sock.updateMediaMessage });
-        const ext = (unwrapped.imageMessage.mimetype || 'image/jpeg').includes('png') ? '.png' : '.jpg';
-        const fileName = `wa_${Date.now()}_${Math.random().toString(36).slice(2, 7)}${ext}`;
-        fs.writeFileSync(path.join(UPLOADS_DIR, fileName), buffer);
-        mediaUrl = `/uploads/${fileName}`;
-      } catch (err) {
-        console.error('[WhatsApp] Failed to download image:', err.message);
+      mediaMime = unwrapped.imageMessage.mimetype || 'image/jpeg';
+      if (downloadMedia) {
+        mediaUrl = await this.downloadMediaSafe(msg, 'image', mediaMime);
+        downloadedMedia = Boolean(mediaUrl);
       }
+      if (!body && !mediaUrl) body = '[صورة]';
+    } else if (unwrapped.videoMessage) {
+      mediaType = 'video';
+      mediaMime = unwrapped.videoMessage.mimetype || 'video/mp4';
+      if (downloadMedia) {
+        mediaUrl = await this.downloadMediaSafe(msg, 'video', mediaMime);
+        downloadedMedia = Boolean(mediaUrl);
+      }
+      if (!body) body = '[فيديو]';
     } else if (unwrapped.audioMessage) {
       mediaType = 'audio';
-      body = body || '[رسالة صوتية]';
+      mediaMime = unwrapped.audioMessage.mimetype || 'audio/ogg';
+      if (downloadMedia) {
+        mediaUrl = await this.downloadMediaSafe(msg, 'audio', mediaMime);
+        downloadedMedia = Boolean(mediaUrl);
+      }
+      if (!body) body = unwrapped.audioMessage.ptt ? '[رسالة صوتية]' : '[ملف صوتي]';
+    } else if (unwrapped.documentMessage) {
+      mediaType = 'document';
+      mediaMime = unwrapped.documentMessage.mimetype || 'application/octet-stream';
+      mediaName = unwrapped.documentMessage.fileName || unwrapped.documentMessage.title || 'مستند';
+      if (downloadMedia) {
+        mediaUrl = await this.downloadMediaSafe(msg, 'document', mediaMime, mediaName);
+        downloadedMedia = Boolean(mediaUrl);
+      }
+      if (!body) body = `📎 ${mediaName}`;
+    } else if (unwrapped.stickerMessage) {
+      mediaType = 'sticker';
+      mediaMime = unwrapped.stickerMessage.mimetype || 'image/webp';
+      if (downloadMedia) {
+        mediaUrl = await this.downloadMediaSafe(msg, 'sticker', mediaMime);
+        downloadedMedia = Boolean(mediaUrl);
+      }
+      if (!body) body = '[ملصق]';
+    } else if (unwrapped.contactMessage) {
+      const cName = unwrapped.contactMessage.displayName || 'جهة اتصال';
+      body = body || `📇 جهة اتصال: ${cName}`;
+    } else if (unwrapped.contactsArrayMessage) {
+      const names = (unwrapped.contactsArrayMessage.contacts || []).map((c) => c.displayName).filter(Boolean);
+      body = body || `📇 جهات اتصال: ${names.join('، ')}`;
+    } else if (unwrapped.locationMessage) {
+      const lat = unwrapped.locationMessage.degreesLatitude;
+      const lng = unwrapped.locationMessage.degreesLongitude;
+      body = body || `📍 موقع: https://maps.google.com/?q=${lat},${lng}`;
     }
 
-    if (!body && !mediaUrl) return;
+    if (!body && !mediaUrl) return null;
 
-    const customer = findOrCreateCustomer({
-      phone: normalizePhone(remoteJid),
-      jid: remoteJid,
-      name: msg.pushName || '',
+    const waMsgId = msg.key?.id || '';
+    const waTimestamp = toTimestampMs(msg.messageTimestamp);
+    const identity = this.resolveContactIdentity(remoteJid, msg.key, !msg.key?.fromMe ? msg.pushName : '');
+    const customer = findOrCreateCustomer(identity);
+
+    if (msg.key?.fromMe) {
+      if (waMsgId && this.recentBotMsgIds.has(waMsgId)) {
+        this.recentBotMsgIds.delete(waMsgId);
+        return { archived: false, duplicateBot: true, downloadedMedia };
+      }
+      const { inserted } = archiveMessage({
+        customerId: customer.id,
+        direction: 'out',
+        body: body.trim(),
+        mediaUrl,
+        mediaType,
+        mediaName,
+        mediaMime,
+        waMsgId,
+        waTimestamp,
+        status: 'sent',
+        isAi: 0,
+        isHistory: isHistory ? 1 : 0,
+      });
+      if (inserted && isLive) {
+        // Human handoff detection: pause AI for this chat when store owner replies directly from phone
+        db.prepare("UPDATE customers SET ai_enabled = 0, updated_at = datetime('now','localtime') WHERE id = ?").run(customer.id);
+      }
+      return { archived: inserted, direction: 'out', downloadedMedia };
+    }
+
+    if (!isLive) {
+      const { inserted } = archiveMessage({
+        customerId: customer.id,
+        direction: 'in',
+        body,
+        mediaUrl,
+        mediaType,
+        mediaName,
+        mediaMime,
+        waMsgId,
+        waTimestamp,
+        status: 'received',
+        isAi: 0,
+        isHistory: 1,
+      });
+      return { archived: inserted, direction: 'in', downloadedMedia };
+    }
+
+    const res = await this.ingestCustomerMessage({
+      customer,
+      body,
+      mediaUrl,
+      mediaType,
+      mediaName,
+      mediaMime,
+      waMsgId,
+      waTimestamp,
     });
-
-    await this.ingestCustomerMessage({ customer, body, mediaUrl, mediaType });
+    return { ...res, downloadedMedia };
   }
 
-  async ingestCustomerMessage({ customer, body, mediaUrl = '', mediaType = 'text' }) {
-    // 1. Save incoming customer message
-    db.prepare(`
-      INSERT INTO messages (customer_id, direction, body, media_url, media_type, status, is_ai)
-      VALUES (?, 'in', ?, ?, ?, 'received', 0)
-    `).run(customer.id, body || '', mediaUrl || '', mediaType || 'text');
+  async ingestCustomerMessage({
+    customer,
+    body,
+    mediaUrl = '',
+    mediaType = 'text',
+    mediaName = '',
+    mediaMime = '',
+    waMsgId = '',
+    waTimestamp = 0,
+  }) {
+    // 1. Archive incoming message (deduplicated by wa_msg_id)
+    const { inserted } = archiveMessage({
+      customerId: customer.id,
+      direction: 'in',
+      body: body || '',
+      mediaUrl: mediaUrl || '',
+      mediaType: mediaType || 'text',
+      mediaName: mediaName || '',
+      mediaMime: mediaMime || '',
+      waMsgId: waMsgId || '',
+      waTimestamp: waTimestamp || Date.now(),
+      status: 'received',
+      isAi: 0,
+      isHistory: 0,
+    });
+
+    if (!inserted) {
+      return { handled: false, reason: 'duplicate' };
+    }
 
     db.prepare("UPDATE customers SET updated_at = datetime('now','localtime') WHERE id = ?").run(customer.id);
 
@@ -336,13 +641,16 @@ class WhatsAppManager {
       });
       return { handled: true, mode: 'auto', result, message: sendRes.message };
     } else {
-      const ins = db
-        .prepare(`
-          INSERT INTO messages (customer_id, direction, body, media_type, ai_analysis_json, status, is_ai)
-          VALUES (?, 'out', ?, 'text', ?, 'draft', 1)
-        `)
-        .run(customer.id, result.replyText, JSON.stringify(result.analysis || {}));
-      const draftMsg = db.prepare('SELECT * FROM messages WHERE id = ?').get(ins.lastInsertRowid);
+      const { message: draftMsg } = archiveMessage({
+        customerId: customer.id,
+        direction: 'out',
+        body: result.replyText,
+        mediaType: 'text',
+        aiAnalysisJson: JSON.stringify(result.analysis || {}),
+        status: 'draft',
+        isAi: 1,
+        waTimestamp: Date.now(),
+      });
       return { handled: true, mode: 'draft', result, message: draftMsg };
     }
   }
@@ -372,7 +680,8 @@ class WhatsAppManager {
         const errBody = await res.text();
         throw new Error(`Meta Cloud API error: ${errBody}`);
       }
-      return { delivered: true, channel: 'cloud_api' };
+      const resJson = await res.json().catch(() => ({}));
+      return { delivered: true, channel: 'cloud_api', waMsgId: resJson?.messages?.[0]?.id || '' };
     }
 
     // Option B: Direct Baileys socket
@@ -381,39 +690,45 @@ class WhatsAppManager {
       await this.sock.sendPresenceUpdate('composing', jid).catch(() => {});
       await new Promise((r) => setTimeout(r, 900));
       const sent = await this.sock.sendMessage(jid, { text });
-      if (sent?.key?.id) {
-        this.recentBotMsgIds.add(sent.key.id);
-        if (this.recentBotMsgIds.size > 100) {
+      const waMsgId = sent?.key?.id || '';
+      if (waMsgId) {
+        this.recentBotMsgIds.add(waMsgId);
+        if (this.recentBotMsgIds.size > 200) {
           const first = this.recentBotMsgIds.values().next().value;
           if (first) this.recentBotMsgIds.delete(first);
         }
       }
       await this.sock.sendPresenceUpdate('paused', jid).catch(() => {});
-      return { delivered: true, channel: 'baileys' };
+      return { delivered: true, channel: 'baileys', waMsgId };
     }
 
     // Local / Offline mode (recorded in app chat even when WhatsApp is not paired yet)
-    return { delivered: false, channel: 'local_only' };
+    return { delivered: false, channel: 'local_only', waMsgId: '' };
   }
 
   async sendMessage(customer, text, { isAi = false, analysisJson = '' } = {}) {
-    let delivery = { delivered: false, channel: 'local_only' };
+    let delivery = { delivered: false, channel: 'local_only', waMsgId: '' };
     try {
       delivery = await this.sendTextToWhatsApp(customer, text);
     } catch (err) {
       console.error('[WhatsApp] Send failed:', err.message);
-      delivery = { delivered: false, channel: 'error', error: err.message };
+      delivery = { delivered: false, channel: 'error', error: err.message, waMsgId: '' };
     }
 
-    const ins = db
-      .prepare(`
-        INSERT INTO messages (customer_id, direction, body, media_type, ai_analysis_json, status, is_ai)
-        VALUES (?, 'out', ?, 'text', ?, 'sent', ?)
-      `)
-      .run(customer.id, text, analysisJson, isAi ? 1 : 0);
+    const { message: saved } = archiveMessage({
+      customerId: customer.id,
+      direction: 'out',
+      body: text,
+      mediaType: 'text',
+      aiAnalysisJson: analysisJson,
+      waMsgId: delivery.waMsgId || '',
+      waTimestamp: Date.now(),
+      status: 'sent',
+      isAi: isAi ? 1 : 0,
+      createdAt: formatLocalDateTime(Date.now()),
+    });
 
     db.prepare("UPDATE customers SET updated_at = datetime('now','localtime') WHERE id = ?").run(customer.id);
-    const saved = db.prepare('SELECT * FROM messages WHERE id = ?').get(ins.lastInsertRowid);
     return { message: saved, delivery };
   }
 
@@ -423,14 +738,15 @@ class WhatsAppManager {
     const customer = db.prepare('SELECT * FROM customers WHERE id = ?').get(msg.customer_id);
     const finalText = editedBody !== null && editedBody !== undefined ? editedBody : msg.body;
 
-    let delivery = { delivered: false, channel: 'local_only' };
+    let delivery = { delivered: false, channel: 'local_only', waMsgId: '' };
     try {
       delivery = await this.sendTextToWhatsApp(customer, finalText);
     } catch (err) {
-      delivery = { delivered: false, channel: 'error', error: err.message };
+      delivery = { delivered: false, channel: 'error', error: err.message, waMsgId: '' };
     }
 
-    db.prepare("UPDATE messages SET body = ?, status = 'sent' WHERE id = ?").run(finalText, messageId);
+    db.prepare("UPDATE messages SET body = ?, status = 'sent', wa_msg_id = COALESCE(NULLIF(?, ''), wa_msg_id) WHERE id = ?")
+      .run(finalText, delivery.waMsgId || '', messageId);
     const updated = db.prepare('SELECT * FROM messages WHERE id = ?').get(messageId);
     return { message: updated, delivery };
   }

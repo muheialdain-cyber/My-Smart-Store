@@ -116,6 +116,16 @@ CREATE TABLE IF NOT EXISTS messages (
   body TEXT DEFAULT '',
   media_url TEXT DEFAULT '',
   media_type TEXT DEFAULT 'text',
+  media_name TEXT DEFAULT '',
+  media_mime TEXT DEFAULT '',
+  wa_msg_id TEXT DEFAULT '',
+  wa_timestamp INTEGER DEFAULT 0,
+  is_deleted_remote INTEGER DEFAULT 0,
+  deleted_at TEXT DEFAULT '',
+  is_edited INTEGER DEFAULT 0,
+  original_body TEXT DEFAULT '',
+  edit_history_json TEXT DEFAULT '',
+  is_history INTEGER DEFAULT 0,
   ai_analysis_json TEXT DEFAULT '',
   status TEXT DEFAULT 'received',
   is_ai INTEGER DEFAULT 0,
@@ -123,6 +133,27 @@ CREATE TABLE IF NOT EXISTS messages (
   created_at TEXT DEFAULT (datetime('now','localtime'))
 );
 `);
+
+function ensureColumn(table, column, definition) {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all();
+  if (!cols.some((c) => c.name === column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition};`);
+  }
+}
+
+ensureColumn('messages', 'media_name', "TEXT DEFAULT ''");
+ensureColumn('messages', 'media_mime', "TEXT DEFAULT ''");
+ensureColumn('messages', 'wa_msg_id', "TEXT DEFAULT ''");
+ensureColumn('messages', 'wa_timestamp', 'INTEGER DEFAULT 0');
+ensureColumn('messages', 'is_deleted_remote', 'INTEGER DEFAULT 0');
+ensureColumn('messages', 'deleted_at', "TEXT DEFAULT ''");
+ensureColumn('messages', 'is_edited', 'INTEGER DEFAULT 0');
+ensureColumn('messages', 'original_body', "TEXT DEFAULT ''");
+ensureColumn('messages', 'edit_history_json', "TEXT DEFAULT ''");
+ensureColumn('messages', 'is_history', 'INTEGER DEFAULT 0');
+
+db.exec('CREATE INDEX IF NOT EXISTS idx_messages_wa_msg_id ON messages(wa_msg_id);');
+db.exec('CREATE INDEX IF NOT EXISTS idx_messages_customer_id ON messages(customer_id);');
 
 export const DEFAULT_SETTINGS = {
   store_name: 'متجري الذكي',
@@ -173,6 +204,13 @@ export function normalizePhone(raw) {
   return digits;
 }
 
+export function formatLocalDateTime(tsMs) {
+  const d = tsMs && Number(tsMs) > 0 ? new Date(Number(tsMs)) : new Date();
+  if (Number.isNaN(d.getTime())) return new Date().toISOString().replace('T', ' ').slice(0, 19);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
 export function getNextBagNumber() {
   const row = db.prepare('SELECT COALESCE(MAX(bag_number), 0) AS max_bag FROM customers').get();
   return Number(row?.max_bag || 0) + 1;
@@ -180,19 +218,126 @@ export function getNextBagNumber() {
 
 export function findOrCreateCustomer({ phone, jid, name }) {
   const cleanPhone = normalizePhone(phone || jid);
-  let customer = db.prepare('SELECT * FROM customers WHERE phone = ?').get(cleanPhone);
+  let customer = cleanPhone ? db.prepare('SELECT * FROM customers WHERE phone = ?').get(cleanPhone) : null;
+  if (!customer && jid) {
+    customer = db.prepare('SELECT * FROM customers WHERE jid = ?').get(jid);
+  }
   if (!customer) {
     const bagNumber = getNextBagNumber();
     const displayName = name?.trim() || `زبونة #${bagNumber}`;
     const res = db
       .prepare('INSERT INTO customers (phone, jid, name, bag_number) VALUES (?, ?, ?, ?)')
-      .run(cleanPhone, jid || `${cleanPhone}@s.whatsapp.net`, displayName, bagNumber);
+      .run(cleanPhone || String(jid || `c_${Date.now()}`), jid || `${cleanPhone}@s.whatsapp.net`, displayName, bagNumber);
     customer = db.prepare('SELECT * FROM customers WHERE id = ?').get(res.lastInsertRowid);
-  } else if (name && name.trim() && customer.name.startsWith('زبونة #')) {
-    db.prepare("UPDATE customers SET name = ?, updated_at = datetime('now','localtime') WHERE id = ?").run(name.trim(), customer.id);
-    customer = db.prepare('SELECT * FROM customers WHERE id = ?').get(customer.id);
+  } else {
+    const updates = [];
+    const params = [];
+    if (name && name.trim() && (customer.name.startsWith('زبونة #') || customer.name === customer.phone)) {
+      updates.push('name = ?');
+      params.push(name.trim());
+    }
+    if (jid && (!customer.jid || (customer.jid.endsWith('@lid') && jid.endsWith('@s.whatsapp.net')))) {
+      updates.push('jid = ?');
+      params.push(jid);
+    }
+    if (updates.length > 0) {
+      updates.push("updated_at = datetime('now','localtime')");
+      params.push(customer.id);
+      db.prepare(`UPDATE customers SET ${updates.join(', ')} WHERE id = ?`).run(...params);
+      customer = db.prepare('SELECT * FROM customers WHERE id = ?').get(customer.id);
+    }
   }
   return customer;
+}
+
+export function findMessageByWaId(waMsgId) {
+  if (!waMsgId) return null;
+  return db.prepare('SELECT * FROM messages WHERE wa_msg_id = ? ORDER BY id DESC LIMIT 1').get(String(waMsgId));
+}
+
+export function archiveMessage({
+  customerId,
+  direction = 'in',
+  body = '',
+  mediaUrl = '',
+  mediaType = 'text',
+  mediaName = '',
+  mediaMime = '',
+  waMsgId = '',
+  waTimestamp = 0,
+  aiAnalysisJson = '',
+  status = 'received',
+  isAi = 0,
+  isHistory = 0,
+  createdAt = '',
+}) {
+  if (waMsgId) {
+    const existing = findMessageByWaId(waMsgId);
+    if (existing) {
+      return { message: existing, inserted: false };
+    }
+  }
+  const tsStr = createdAt || formatLocalDateTime(waTimestamp);
+  const ins = db
+    .prepare(`
+      INSERT INTO messages (
+        customer_id, direction, body, media_url, media_type, media_name, media_mime,
+        wa_msg_id, wa_timestamp, is_history, ai_analysis_json, status, is_ai, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `)
+    .run(
+      customerId,
+      direction,
+      body || '',
+      mediaUrl || '',
+      mediaType || 'text',
+      mediaName || '',
+      mediaMime || '',
+      waMsgId || '',
+      Number(waTimestamp || 0),
+      isHistory ? 1 : 0,
+      aiAnalysisJson || '',
+      status,
+      isAi ? 1 : 0,
+      tsStr
+    );
+  const row = db.prepare('SELECT * FROM messages WHERE id = ?').get(ins.lastInsertRowid);
+  return { message: row, inserted: true };
+}
+
+export function markMessageRevoked(waMsgId) {
+  if (!waMsgId) return null;
+  const existing = findMessageByWaId(waMsgId);
+  if (!existing) return null;
+  if (!existing.is_deleted_remote) {
+    db.prepare("UPDATE messages SET is_deleted_remote = 1, deleted_at = datetime('now','localtime') WHERE id = ?").run(existing.id);
+  }
+  return db.prepare('SELECT * FROM messages WHERE id = ?').get(existing.id);
+}
+
+export function markMessageEdited(waMsgId, newBody) {
+  if (!waMsgId) return null;
+  const existing = findMessageByWaId(waMsgId);
+  if (!existing) return null;
+  const cleanNew = String(newBody || '').trim();
+  if (!cleanNew || cleanNew === existing.body) return existing;
+
+  let history = [];
+  try {
+    if (existing.edit_history_json) history = JSON.parse(existing.edit_history_json);
+  } catch {
+    history = [];
+  }
+  history.push({ body: existing.body, edited_at: formatLocalDateTime(Date.now()) });
+  const originalBody = existing.original_body || existing.body;
+
+  db.prepare(`
+    UPDATE messages
+    SET body = ?, is_edited = 1, original_body = ?, edit_history_json = ?
+    WHERE id = ?
+  `).run(cleanNew, originalBody, JSON.stringify(history), existing.id);
+
+  return db.prepare('SELECT * FROM messages WHERE id = ?').get(existing.id);
 }
 
 export function getActiveBatch(sourceType = 'shein', supplierName = 'SHEIN') {
