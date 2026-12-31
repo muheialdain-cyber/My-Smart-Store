@@ -184,4 +184,32 @@ func TestArchivePersistenceRevokeEditAndHistory(t *testing.T) {
 	if page2.Messages[0].EventType != "revoke" || page2.Messages[1].Phone != "967779998877" || !page2.Messages[1].IsHistory {
 		t.Fatalf("unexpected page2 items: %+v", page2.Messages)
 	}
+
+	// 5. Test /wa/media-restore + /wa/media/ serving for Phase C backup portability
+	restorePayload := `{"filename":"restored_test.jpg","base64":"data:image/jpeg;base64,aGVsbG8td2FFbmdpbmU="}`
+	resResp, err := http.Post("http://127.0.0.1:18461/wa/media-restore", "application/json", bytes.NewBufferString(restorePayload))
+	if err != nil {
+		t.Fatalf("media-restore POST failed: %v", err)
+	}
+	var restoreOut struct {
+		OK       bool   `json:"ok"`
+		Filename string `json:"filename"`
+		MediaURL string `json:"mediaUrl"`
+	}
+	_ = json.NewDecoder(resResp.Body).Decode(&restoreOut)
+	resResp.Body.Close()
+	if resResp.StatusCode != 200 || !restoreOut.OK || restoreOut.Filename != "restored_test.jpg" {
+		t.Fatalf("unexpected media-restore response: status=%d out=%+v", resResp.StatusCode, restoreOut)
+	}
+
+	mediaGet, err := http.Get(restoreOut.MediaURL)
+	if err != nil {
+		t.Fatalf("media GET failed: %v", err)
+	}
+	var buf bytes.Buffer
+	_, _ = buf.ReadFrom(mediaGet.Body)
+	mediaGet.Body.Close()
+	if mediaGet.StatusCode != 200 || buf.String() != "hello-waEngine" {
+		t.Fatalf("expected restored bytes 'hello-waEngine', got status=%d body=%q", mediaGet.StatusCode, buf.String())
+	}
 }

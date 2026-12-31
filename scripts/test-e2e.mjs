@@ -158,7 +158,78 @@ async function run() {
   assert.equal(reclass.data.classification_source, 'manual');
   assert.ok(reclass.data.bag_number > 0, 'reclassifying to customer should assign bag_number');
 
-  // 10. Clean up test data so store stays spotless
+  // 10. Phase C: Full Backup & Restore (Export -> Preview -> Reset -> Replace w/ Portable Media -> Merge Idempotency)
+  const expRes = await api('/api/backup/export');
+  assert.equal(expRes.status, 200, 'backup export should succeed');
+  assert.equal(expRes.data.format, 'my-smart-store-backup');
+  assert.ok(expRes.data.counts.customers >= 3, 'backup should include customers and suppliers');
+  assert.ok(expRes.data.counts.messages >= 2, 'backup should include archived messages');
+  assert.ok(expRes.data.data.order_items.length >= 1, 'backup should include order items');
+
+  // Inject portable Android-style media entry to test cross-device restore -> /uploads/...
+  const augmentedBackup = JSON.parse(JSON.stringify(expRes.data));
+  const firstCustomerId = augmentedBackup.data.customers[0].id;
+  augmentedBackup.data.messages.push({
+    id: 999001,
+    customer_id: firstCustomerId,
+    direction: 'in',
+    body: 'صورة محمولة من الهاتف',
+    media_url: 'http://127.0.0.1:18456/wa/media/e2e_phasec_pic.jpg',
+    media_type: 'image',
+    media_name: 'e2e_phasec_pic.jpg',
+    media_mime: 'image/jpeg',
+    wa_msg_id: 'PORTABLE_MEDIA_1',
+    status: 'received',
+    created_at: '2026-12-31 12:00:00',
+  });
+  augmentedBackup.mediaFiles = [
+    ...(augmentedBackup.mediaFiles || []),
+    {
+      filename: 'e2e_phasec_pic.jpg',
+      mime: 'image/jpeg',
+      base64: 'data:image/jpeg;base64,aGVsbG8td2FFbmdpbmU=',
+    },
+  ];
+
+  const prevRes = await api('/api/backup/restore', {
+    method: 'POST',
+    body: JSON.stringify({ backup: augmentedBackup, previewOnly: true }),
+  });
+  assert.equal(prevRes.status, 200, 'backup preview should succeed');
+  assert.equal(prevRes.data.counts.mediaFiles >= 1, true, 'preview should count mediaFiles');
+
+  await api('/api/store/reset', { method: 'POST' });
+  const afterResetDash = await api('/api/dashboard');
+  assert.equal(afterResetDash.data.stats.customersCount, 0, 'store reset should clear customers');
+
+  const repRes = await api('/api/backup/restore', {
+    method: 'POST',
+    body: JSON.stringify({ backup: augmentedBackup, mode: 'replace', restoreSettings: true }),
+  });
+  assert.equal(repRes.status, 200, 'replace restore should succeed');
+  assert.ok(repRes.data.stats.mediaRestored >= 1, 'mediaFiles should be written to uploads');
+
+  const restoredMediaResp = await fetch(`${BASE}/uploads/e2e_phasec_pic.jpg`);
+  assert.equal(restoredMediaResp.status, 200, 'restored portable media should be served at /uploads/');
+  assert.equal(await restoredMediaResp.text(), 'hello-waEngine', 'restored media bytes must match');
+
+  const restoredThread = await api(`/api/chats/${firstCustomerId}/messages`);
+  assert.ok(
+    restoredThread.data.messages.some((m) => m.wa_msg_id === 'PORTABLE_MEDIA_1' && m.media_url === '/uploads/e2e_phasec_pic.jpg'),
+    'restored message should remap Android mediaUrl to /uploads/'
+  );
+
+  // Merge same backup again and verify deduplication
+  const countBeforeMerge = (await api('/api/archive/stats')).data.totalMessages;
+  const mergeRes = await api('/api/backup/restore', {
+    method: 'POST',
+    body: JSON.stringify({ backup: augmentedBackup, mode: 'merge', restoreSettings: false }),
+  });
+  assert.equal(mergeRes.status, 200, 'merge restore should succeed');
+  const countAfterMerge = (await api('/api/archive/stats')).data.totalMessages;
+  assert.equal(countAfterMerge, countBeforeMerge, 'merge restore must deduplicate existing messages');
+
+  // 11. Clean up test data so store stays spotless
   await api(`/api/order-items/${itemId}`, { method: 'DELETE' });
   await api('/api/store/reset', { method: 'POST' });
 

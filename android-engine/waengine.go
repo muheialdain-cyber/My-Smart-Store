@@ -3,6 +3,7 @@ package waengine
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -164,6 +165,7 @@ func StartServer(dataDir string, port int32) string {
 	mux.HandleFunc("/wa/send", m.withCORS(m.handleSend))
 	mux.HandleFunc("/wa/inbox", m.withCORS(m.handleInbox))
 	mux.HandleFunc("/wa/media/", m.withCORS(m.handleMedia))
+	mux.HandleFunc("/wa/media-restore", m.withCORS(m.handleMediaRestore))
 
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
 	ln, err := net.Listen("tcp", addr)
@@ -1427,4 +1429,59 @@ func (m *engineManager) handleMedia(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.ServeFile(w, r, filepath.Join(m.mediaDir, name))
+}
+
+func (m *engineManager) handleMediaRestore(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 40*1024*1024)
+	var req struct {
+		Filename string `json:"filename"`
+		Base64   string `json:"base64"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json payload"})
+		return
+	}
+	name := filepath.Base(strings.TrimSpace(req.Filename))
+	name = strings.Map(func(c rune) rune {
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' {
+			return c
+		}
+		return '_'
+	}, name)
+	if name == "" || name == "." || name == ".." || name == "/" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid filename"})
+		return
+	}
+
+	dataStr := strings.TrimSpace(req.Base64)
+	if idx := strings.Index(dataStr, ";base64,"); idx >= 0 {
+		dataStr = dataStr[idx+8:]
+	}
+	raw, err := base64.StdEncoding.DecodeString(dataStr)
+	if err != nil {
+		raw, err = base64.RawStdEncoding.DecodeString(strings.TrimRight(dataStr, "="))
+	}
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid base64 payload"})
+		return
+	}
+
+	if err := os.MkdirAll(m.mediaDir, 0o755); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	targetPath := filepath.Join(m.mediaDir, name)
+	if err := os.WriteFile(targetPath, raw, 0o644); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"filename": name,
+		"mediaUrl": fmt.Sprintf("http://127.0.0.1:%d/wa/media/%s", m.port, name),
+	})
 }

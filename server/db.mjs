@@ -487,4 +487,679 @@ export function resetAllStoreData() {
   db.exec('DELETE FROM catalog_items;');
   db.exec('DELETE FROM batches;');
   db.exec('DELETE FROM customers;');
+  try {
+    db.exec("DELETE FROM sqlite_sequence WHERE name IN ('customers','catalog_items','batches','order_items','payments','messages');");
+  } catch {
+    // sqlite_sequence may not exist yet
+  }
+}
+
+const MIME_BY_EXT = {
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.mp4': 'video/mp4',
+  '.mov': 'video/quicktime',
+  '.webm': 'video/webm',
+  '.ogg': 'audio/ogg',
+  '.opus': 'audio/opus',
+  '.mp3': 'audio/mpeg',
+  '.m4a': 'audio/mp4',
+  '.aac': 'audio/aac',
+  '.pdf': 'application/pdf',
+  '.txt': 'text/plain',
+};
+
+function sanitizeBackupFilename(name) {
+  const base = path.basename(String(name || '').trim()).replace(/[^a-zA-Z0-9._-]/g, '_');
+  if (!base || base === '.' || base === '..') return '';
+  return base;
+}
+
+function extractLocalMediaFilename(url) {
+  if (!url) return '';
+  const clean = String(url).split('?')[0].trim();
+  if (clean.startsWith('/uploads/')) {
+    return sanitizeBackupFilename(clean.slice('/uploads/'.length));
+  }
+  const waMatch = clean.match(/^https?:\/\/(?:127\.0\.0\.1|localhost):\d+\/wa\/media\/(.+)$/);
+  if (waMatch) {
+    return sanitizeBackupFilename(waMatch[1]);
+  }
+  return '';
+}
+
+function normalizeBackupData(payload) {
+  const raw = payload?.data && typeof payload.data === 'object' ? payload.data : payload;
+  if (!raw || typeof raw !== 'object') {
+    throw new Error('صيغة ملف النسخة الاحتياطية غير صالحة');
+  }
+  const customers = Array.isArray(raw.customers) ? raw.customers : [];
+  const catalog_items = Array.isArray(raw.catalog_items)
+    ? raw.catalog_items
+    : Array.isArray(raw.catalog)
+    ? raw.catalog
+    : [];
+  const batches = Array.isArray(raw.batches) ? raw.batches : [];
+  const order_items = Array.isArray(raw.order_items)
+    ? raw.order_items
+    : Array.isArray(raw.items)
+    ? raw.items
+    : [];
+  const payments = Array.isArray(raw.payments) ? raw.payments : [];
+  const messages = Array.isArray(raw.messages) ? raw.messages : [];
+  const settings = raw.settings && typeof raw.settings === 'object' ? raw.settings : null;
+
+  const hasValidHeader =
+    payload?.format === 'my-smart-store-backup' ||
+    Array.isArray(raw.customers) ||
+    Array.isArray(raw.messages) ||
+    Array.isArray(raw.order_items) ||
+    Array.isArray(raw.items);
+
+  if (!hasValidHeader) {
+    throw new Error('الملف لا يحتوي على بيانات متجر صالحة');
+  }
+
+  return {
+    settings,
+    customers,
+    catalog_items,
+    batches,
+    order_items,
+    payments,
+    messages,
+  };
+}
+
+export function summarizeBackupPayload(payload) {
+  const data = normalizeBackupData(payload);
+  const mediaFiles = Array.isArray(payload?.mediaFiles) ? payload.mediaFiles : [];
+  return {
+    format: payload?.format || 'my-smart-store-backup',
+    version: Number(payload?.version || 1),
+    exportedAt: payload?.exportedAt || '',
+    source: payload?.source || 'unknown',
+    counts: {
+      customers: data.customers.length,
+      catalog_items: data.catalog_items.length,
+      batches: data.batches.length,
+      order_items: data.order_items.length,
+      payments: data.payments.length,
+      messages: data.messages.length,
+      mediaFiles: mediaFiles.length,
+      hasSettings: Boolean(data.settings),
+    },
+  };
+}
+
+export function exportFullBackup() {
+  const settings = getSettings();
+  const customers = db.prepare('SELECT * FROM customers ORDER BY id ASC').all();
+  const catalog_items = db.prepare('SELECT * FROM catalog_items ORDER BY id ASC').all();
+  const batches = db.prepare('SELECT * FROM batches ORDER BY id ASC').all();
+  const order_items = db.prepare('SELECT * FROM order_items ORDER BY id ASC').all();
+  const payments = db.prepare('SELECT * FROM payments ORDER BY id ASC').all();
+  const messages = db.prepare('SELECT * FROM messages ORDER BY id ASC').all();
+
+  const fileMimeHint = new Map();
+  const referencedNames = new Set();
+
+  for (const m of messages) {
+    const fn = extractLocalMediaFilename(m.media_url);
+    if (fn) {
+      referencedNames.add(fn);
+      if (m.media_mime) fileMimeHint.set(fn, m.media_mime);
+    }
+  }
+  for (const it of order_items) {
+    const fn = extractLocalMediaFilename(it.image_url);
+    if (fn) referencedNames.add(fn);
+  }
+  for (const ci of catalog_items) {
+    const fn = extractLocalMediaFilename(ci.image_url);
+    if (fn) referencedNames.add(fn);
+  }
+
+  try {
+    for (const entry of fs.readdirSync(UPLOADS_DIR)) {
+      if (!entry.startsWith('.')) referencedNames.add(entry);
+    }
+  } catch {
+    // uploads dir optional
+  }
+
+  const MAX_SINGLE_FILE_BYTES = 8 * 1024 * 1024;
+  const MAX_TOTAL_BYTES = 45 * 1024 * 1024;
+  let totalEncodedBytes = 0;
+  const mediaFiles = [];
+
+  for (const rawName of referencedNames) {
+    const fname = sanitizeBackupFilename(rawName);
+    if (!fname) continue;
+    const fullPath = path.join(UPLOADS_DIR, fname);
+    if (!fs.existsSync(fullPath)) continue;
+    let stat;
+    try {
+      stat = fs.statSync(fullPath);
+    } catch {
+      continue;
+    }
+    if (!stat.isFile() || stat.size > MAX_SINGLE_FILE_BYTES) continue;
+    if (totalEncodedBytes + stat.size > MAX_TOTAL_BYTES) break;
+    try {
+      const buf = fs.readFileSync(fullPath);
+      totalEncodedBytes += buf.length;
+      const ext = path.extname(fname).toLowerCase();
+      mediaFiles.push({
+        filename: fname,
+        mime: fileMimeHint.get(fname) || MIME_BY_EXT[ext] || 'application/octet-stream',
+        size: buf.length,
+        base64: buf.toString('base64'),
+      });
+    } catch {
+      // skip unreadable file
+    }
+  }
+
+  return {
+    format: 'my-smart-store-backup',
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    source: 'server',
+    counts: {
+      customers: customers.length,
+      catalog_items: catalog_items.length,
+      batches: batches.length,
+      order_items: order_items.length,
+      payments: payments.length,
+      messages: messages.length,
+      mediaFiles: mediaFiles.length,
+    },
+    data: {
+      settings,
+      customers,
+      catalog_items,
+      batches,
+      order_items,
+      payments,
+      messages,
+    },
+    mediaFiles,
+  };
+}
+
+export function restoreFullBackup(payload, options = {}) {
+  const mode = options.mode === 'merge' ? 'merge' : 'replace';
+  const restoreSettings = options.restoreSettings !== false;
+  const data = normalizeBackupData(payload);
+  const mediaFiles = Array.isArray(payload?.mediaFiles) ? payload.mediaFiles : [];
+
+  const restoredMediaMap = new Map();
+  let mediaRestored = 0;
+
+  for (const mf of mediaFiles) {
+    const safeName = sanitizeBackupFilename(mf?.filename);
+    if (!safeName || !mf?.base64) continue;
+    let b64 = String(mf.base64).trim();
+    const idx = b64.indexOf(';base64,');
+    if (idx >= 0) b64 = b64.slice(idx + 8);
+    try {
+      const buf = Buffer.from(b64, 'base64');
+      if (buf.length > 0 && buf.length <= 25 * 1024 * 1024) {
+        fs.writeFileSync(path.join(UPLOADS_DIR, safeName), buf);
+        restoredMediaMap.set(safeName, `/uploads/${safeName}`);
+        mediaRestored++;
+      }
+    } catch {
+      // skip invalid media entry
+    }
+  }
+
+  const remapMediaUrl = (rawUrl) => {
+    const url = String(rawUrl || '').trim();
+    if (!url) return '';
+    if (url.startsWith('data:')) return url;
+    const fname = extractLocalMediaFilename(url);
+    if (fname) {
+      if (restoredMediaMap.has(fname)) return restoredMediaMap.get(fname);
+      if (fs.existsSync(path.join(UPLOADS_DIR, fname))) return `/uploads/${fname}`;
+    }
+    return url;
+  };
+
+  const stats = {
+    customers: 0,
+    catalog_items: 0,
+    batches: 0,
+    order_items: 0,
+    payments: 0,
+    messages: 0,
+    mediaRestored,
+  };
+
+  db.exec('BEGIN');
+  try {
+    if (restoreSettings && data.settings) {
+      updateSettings(data.settings);
+    }
+
+    if (mode === 'replace') {
+      resetAllStoreData();
+
+      const customerIdSet = new Set();
+      const usedBagNumbers = new Set();
+      const insertCustomer = db.prepare(`
+        INSERT INTO customers (id, phone, jid, name, bag_number, city, notes, ai_enabled, is_demo, created_at, updated_at, contact_type, classification_source)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const c of data.customers) {
+        const id = Number(c.id);
+        if (!Number.isFinite(id) || id <= 0) continue;
+        const cType = ['customer', 'supplier', 'other'].includes(c.contact_type) ? c.contact_type : 'customer';
+        let bagNum = c.bag_number !== null && c.bag_number !== undefined && Number(c.bag_number) > 0 ? Number(c.bag_number) : null;
+        if (bagNum !== null && usedBagNumbers.has(bagNum)) {
+          bagNum = getNextBagNumber();
+        }
+        if (bagNum !== null) usedBagNumbers.add(bagNum);
+        const cleanPhone = normalizePhone(c.phone || '') || String(c.phone || `restored_${id}`);
+        insertCustomer.run(
+          id,
+          cleanPhone,
+          c.jid || null,
+          String(c.name || `جهة #${id}`),
+          bagNum,
+          String(c.city || ''),
+          String(c.notes || ''),
+          c.ai_enabled !== undefined ? Number(c.ai_enabled) : cType === 'customer' ? 1 : 0,
+          Number(c.is_demo || 0),
+          c.created_at || formatLocalDateTime(),
+          c.updated_at || formatLocalDateTime(),
+          cType,
+          c.classification_source === 'manual' ? 'manual' : 'auto'
+        );
+        customerIdSet.add(id);
+        stats.customers++;
+      }
+
+      const insertCatalog = db.prepare(`
+        INSERT INTO catalog_items (id, title, category, supplier_name, supplier_phone, sku, cost_sar, sell_sar, cost_yer, sell_yer, image_url, keywords, in_stock, is_demo, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const ci of data.catalog_items) {
+        const id = Number(ci.id);
+        if (!Number.isFinite(id) || id <= 0) continue;
+        insertCatalog.run(
+          id,
+          String(ci.title || 'منتج'),
+          String(ci.category || 'أدوات منزلية'),
+          String(ci.supplier_name || 'تاجر محلي'),
+          String(ci.supplier_phone || ''),
+          String(ci.sku || ''),
+          Number(ci.cost_sar || 0),
+          Number(ci.sell_sar || 0),
+          Number(ci.cost_yer || 0),
+          Number(ci.sell_yer || 0),
+          remapMediaUrl(ci.image_url),
+          String(ci.keywords || ''),
+          ci.in_stock !== undefined ? Number(ci.in_stock) : 1,
+          Number(ci.is_demo || 0),
+          ci.created_at || formatLocalDateTime()
+        );
+        stats.catalog_items++;
+      }
+
+      const batchIdSet = new Set();
+      const insertBatch = db.prepare(`
+        INSERT INTO batches (id, name, source_type, supplier_name, status, coupon_discount_sar, extra_shipping_sar, notes, is_demo, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const b of data.batches) {
+        const id = Number(b.id);
+        if (!Number.isFinite(id) || id <= 0) continue;
+        insertBatch.run(
+          id,
+          String(b.name || `دفعة #${id}`),
+          String(b.source_type || 'shein'),
+          String(b.supplier_name || 'SHEIN'),
+          String(b.status || 'collecting'),
+          Number(b.coupon_discount_sar || 0),
+          Number(b.extra_shipping_sar || 0),
+          String(b.notes || ''),
+          Number(b.is_demo || 0),
+          b.created_at || formatLocalDateTime()
+        );
+        batchIdSet.add(id);
+        stats.batches++;
+      }
+
+      const insertOrderItem = db.prepare(`
+        INSERT INTO order_items (id, customer_id, batch_id, source_type, supplier_name, title, sku, product_url, image_url, size, color, quantity, original_price_sar, red_price_sar, commission_sar, shipping_sar, unit_cost_sar, unit_sell_sar, unit_sell_yer, total_sell_sar, total_sell_yer, status, sorted_at, notes, is_demo, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const oi of data.order_items) {
+        const id = Number(oi.id);
+        const custId = Number(oi.customer_id);
+        if (!Number.isFinite(id) || id <= 0 || !customerIdSet.has(custId)) continue;
+        const batchId = oi.batch_id && batchIdSet.has(Number(oi.batch_id)) ? Number(oi.batch_id) : null;
+        insertOrderItem.run(
+          id,
+          custId,
+          batchId,
+          String(oi.source_type || 'shein'),
+          String(oi.supplier_name || 'SHEIN'),
+          String(oi.title || 'طلب'),
+          String(oi.sku || ''),
+          String(oi.product_url || ''),
+          remapMediaUrl(oi.image_url),
+          String(oi.size || ''),
+          String(oi.color || ''),
+          Math.max(1, Number(oi.quantity || 1)),
+          Number(oi.original_price_sar || 0),
+          Number(oi.red_price_sar || 0),
+          Number(oi.commission_sar || 0),
+          Number(oi.shipping_sar || 0),
+          Number(oi.unit_cost_sar || 0),
+          Number(oi.unit_sell_sar || 0),
+          Number(oi.unit_sell_yer || 0),
+          Number(oi.total_sell_sar || 0),
+          Number(oi.total_sell_yer || 0),
+          String(oi.status || 'confirmed'),
+          oi.sorted_at || null,
+          String(oi.notes || ''),
+          Number(oi.is_demo || 0),
+          oi.created_at || formatLocalDateTime()
+        );
+        stats.order_items++;
+      }
+
+      const insertPayment = db.prepare(`
+        INSERT INTO payments (id, customer_id, amount_sar, amount_yer, currency, method, note, is_demo, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const p of data.payments) {
+        const id = Number(p.id);
+        const custId = Number(p.customer_id);
+        if (!Number.isFinite(id) || id <= 0 || !customerIdSet.has(custId)) continue;
+        insertPayment.run(
+          id,
+          custId,
+          Number(p.amount_sar || 0),
+          Number(p.amount_yer || 0),
+          String(p.currency || 'SAR'),
+          String(p.method || 'كريمي'),
+          String(p.note || ''),
+          Number(p.is_demo || 0),
+          p.created_at || formatLocalDateTime()
+        );
+        stats.payments++;
+      }
+
+      const insertMessage = db.prepare(`
+        INSERT INTO messages (id, customer_id, direction, body, media_url, media_type, media_name, media_mime, wa_msg_id, wa_timestamp, is_deleted_remote, deleted_at, is_edited, original_body, edit_history_json, is_history, ai_analysis_json, status, is_ai, is_demo, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const m of data.messages) {
+        const id = Number(m.id);
+        const custId = Number(m.customer_id);
+        if (!Number.isFinite(id) || id <= 0 || !customerIdSet.has(custId)) continue;
+        insertMessage.run(
+          id,
+          custId,
+          m.direction === 'out' ? 'out' : 'in',
+          String(m.body || ''),
+          remapMediaUrl(m.media_url),
+          String(m.media_type || 'text'),
+          String(m.media_name || ''),
+          String(m.media_mime || ''),
+          String(m.wa_msg_id || ''),
+          Number(m.wa_timestamp || 0),
+          Number(m.is_deleted_remote || 0),
+          String(m.deleted_at || ''),
+          Number(m.is_edited || 0),
+          String(m.original_body || ''),
+          String(m.edit_history_json || ''),
+          Number(m.is_history || 0),
+          String(m.ai_analysis_json || ''),
+          String(m.status || (m.direction === 'out' ? 'sent' : 'received')),
+          Number(m.is_ai || 0),
+          Number(m.is_demo || 0),
+          m.created_at || formatLocalDateTime()
+        );
+        stats.messages++;
+      }
+    } else {
+      // MERGE mode: preserve existing data and deduplicate incoming records
+      const customerIdMap = new Map();
+      const findByPhone = db.prepare('SELECT * FROM customers WHERE phone = ? LIMIT 1');
+      const findByJid = db.prepare('SELECT * FROM customers WHERE jid = ? LIMIT 1');
+      const findBagTaken = db.prepare('SELECT id FROM customers WHERE bag_number = ? LIMIT 1');
+      const insertCustAuto = db.prepare(`
+        INSERT INTO customers (phone, jid, name, bag_number, city, notes, ai_enabled, is_demo, created_at, updated_at, contact_type, classification_source)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+
+      for (const c of data.customers) {
+        const cleanPhone = normalizePhone(c.phone || '') || String(c.phone || '');
+        let existing = cleanPhone ? findByPhone.get(cleanPhone) : null;
+        if (!existing && c.jid) existing = findByJid.get(c.jid);
+        const cType = ['customer', 'supplier', 'other'].includes(c.contact_type) ? c.contact_type : 'customer';
+
+        if (existing) {
+          customerIdMap.set(Number(c.id), existing.id);
+          if (c.classification_source === 'manual' && existing.classification_source !== 'manual') {
+            reclassifyContact(existing.id, cType, 'manual');
+          }
+          continue;
+        }
+
+        let bagNum = c.bag_number !== null && c.bag_number !== undefined && Number(c.bag_number) > 0 ? Number(c.bag_number) : null;
+        if (bagNum !== null && findBagTaken.get(bagNum)) {
+          bagNum = getNextBagNumber();
+        }
+        if (cType === 'customer' && !bagNum) bagNum = getNextBagNumber();
+
+        const res = insertCustAuto.run(
+          cleanPhone || `merged_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          c.jid || null,
+          String(c.name || `جهة #${bagNum || ''}`.trim()),
+          bagNum,
+          String(c.city || ''),
+          String(c.notes || ''),
+          c.ai_enabled !== undefined ? Number(c.ai_enabled) : cType === 'customer' ? 1 : 0,
+          Number(c.is_demo || 0),
+          c.created_at || formatLocalDateTime(),
+          c.updated_at || formatLocalDateTime(),
+          cType,
+          c.classification_source === 'manual' ? 'manual' : 'auto'
+        );
+        customerIdMap.set(Number(c.id), Number(res.lastInsertRowid));
+        stats.customers++;
+      }
+
+      const dupCatalogStmt = db.prepare(
+        'SELECT id FROM catalog_items WHERE title = ? AND supplier_name = ? AND sku = ? LIMIT 1'
+      );
+      const insertCatAuto = db.prepare(`
+        INSERT INTO catalog_items (title, category, supplier_name, supplier_phone, sku, cost_sar, sell_sar, cost_yer, sell_yer, image_url, keywords, in_stock, is_demo, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const ci of data.catalog_items) {
+        const title = String(ci.title || 'منتج');
+        const supName = String(ci.supplier_name || 'تاجر محلي');
+        const sku = String(ci.sku || '');
+        if (dupCatalogStmt.get(title, supName, sku)) continue;
+        insertCatAuto.run(
+          title,
+          String(ci.category || 'أدوات منزلية'),
+          supName,
+          String(ci.supplier_phone || ''),
+          sku,
+          Number(ci.cost_sar || 0),
+          Number(ci.sell_sar || 0),
+          Number(ci.cost_yer || 0),
+          Number(ci.sell_yer || 0),
+          remapMediaUrl(ci.image_url),
+          String(ci.keywords || ''),
+          ci.in_stock !== undefined ? Number(ci.in_stock) : 1,
+          Number(ci.is_demo || 0),
+          ci.created_at || formatLocalDateTime()
+        );
+        stats.catalog_items++;
+      }
+
+      const batchIdMap = new Map();
+      const dupBatchStmt = db.prepare('SELECT id FROM batches WHERE name = ? AND created_at = ? LIMIT 1');
+      const insertBatchAuto = db.prepare(`
+        INSERT INTO batches (name, source_type, supplier_name, status, coupon_discount_sar, extra_shipping_sar, notes, is_demo, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const b of data.batches) {
+        const bName = String(b.name || 'دفعة مستوردة');
+        const bCreated = b.created_at || formatLocalDateTime();
+        const existingB = dupBatchStmt.get(bName, bCreated);
+        if (existingB) {
+          batchIdMap.set(Number(b.id), existingB.id);
+          continue;
+        }
+        const res = insertBatchAuto.run(
+          bName,
+          String(b.source_type || 'shein'),
+          String(b.supplier_name || 'SHEIN'),
+          String(b.status || 'collecting'),
+          Number(b.coupon_discount_sar || 0),
+          Number(b.extra_shipping_sar || 0),
+          String(b.notes || ''),
+          Number(b.is_demo || 0),
+          bCreated
+        );
+        batchIdMap.set(Number(b.id), Number(res.lastInsertRowid));
+        stats.batches++;
+      }
+
+      const dupOrderStmt = db.prepare(
+        'SELECT id FROM order_items WHERE customer_id = ? AND title = ? AND created_at = ? AND unit_sell_sar = ? LIMIT 1'
+      );
+      const insertOrderAuto = db.prepare(`
+        INSERT INTO order_items (customer_id, batch_id, source_type, supplier_name, title, sku, product_url, image_url, size, color, quantity, original_price_sar, red_price_sar, commission_sar, shipping_sar, unit_cost_sar, unit_sell_sar, unit_sell_yer, total_sell_sar, total_sell_yer, status, sorted_at, notes, is_demo, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const oi of data.order_items) {
+        const targetCust = customerIdMap.get(Number(oi.customer_id));
+        if (!targetCust) continue;
+        const title = String(oi.title || 'طلب');
+        const createdAt = oi.created_at || formatLocalDateTime();
+        const unitSellSar = Number(oi.unit_sell_sar || 0);
+        if (dupOrderStmt.get(targetCust, title, createdAt, unitSellSar)) continue;
+        const targetBatch = oi.batch_id ? batchIdMap.get(Number(oi.batch_id)) ?? null : null;
+        insertOrderAuto.run(
+          targetCust,
+          targetBatch,
+          String(oi.source_type || 'shein'),
+          String(oi.supplier_name || 'SHEIN'),
+          title,
+          String(oi.sku || ''),
+          String(oi.product_url || ''),
+          remapMediaUrl(oi.image_url),
+          String(oi.size || ''),
+          String(oi.color || ''),
+          Math.max(1, Number(oi.quantity || 1)),
+          Number(oi.original_price_sar || 0),
+          Number(oi.red_price_sar || 0),
+          Number(oi.commission_sar || 0),
+          Number(oi.shipping_sar || 0),
+          Number(oi.unit_cost_sar || 0),
+          unitSellSar,
+          Number(oi.unit_sell_yer || 0),
+          Number(oi.total_sell_sar || 0),
+          Number(oi.total_sell_yer || 0),
+          String(oi.status || 'confirmed'),
+          oi.sorted_at || null,
+          String(oi.notes || ''),
+          Number(oi.is_demo || 0),
+          createdAt
+        );
+        stats.order_items++;
+      }
+
+      const dupPayStmt = db.prepare(
+        'SELECT id FROM payments WHERE customer_id = ? AND amount_sar = ? AND amount_yer = ? AND created_at = ? LIMIT 1'
+      );
+      const insertPayAuto = db.prepare(`
+        INSERT INTO payments (customer_id, amount_sar, amount_yer, currency, method, note, is_demo, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const p of data.payments) {
+        const targetCust = customerIdMap.get(Number(p.customer_id));
+        if (!targetCust) continue;
+        const amtSar = Number(p.amount_sar || 0);
+        const amtYer = Number(p.amount_yer || 0);
+        const createdAt = p.created_at || formatLocalDateTime();
+        if (dupPayStmt.get(targetCust, amtSar, amtYer, createdAt)) continue;
+        insertPayAuto.run(
+          targetCust,
+          amtSar,
+          amtYer,
+          String(p.currency || 'SAR'),
+          String(p.method || 'كريمي'),
+          String(p.note || ''),
+          Number(p.is_demo || 0),
+          createdAt
+        );
+        stats.payments++;
+      }
+
+      const dupMsgByWaId = db.prepare('SELECT id FROM messages WHERE customer_id = ? AND wa_msg_id = ? LIMIT 1');
+      const dupMsgExact = db.prepare(
+        'SELECT id FROM messages WHERE customer_id = ? AND direction = ? AND body = ? AND created_at = ? AND media_type = ? LIMIT 1'
+      );
+      const insertMsgAuto = db.prepare(`
+        INSERT INTO messages (customer_id, direction, body, media_url, media_type, media_name, media_mime, wa_msg_id, wa_timestamp, is_deleted_remote, deleted_at, is_edited, original_body, edit_history_json, is_history, ai_analysis_json, status, is_ai, is_demo, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const m of data.messages) {
+        const targetCust = customerIdMap.get(Number(m.customer_id));
+        if (!targetCust) continue;
+        const waMsgId = String(m.wa_msg_id || '');
+        const dir = m.direction === 'out' ? 'out' : 'in';
+        const body = String(m.body || '');
+        const createdAt = m.created_at || formatLocalDateTime();
+        const mediaType = String(m.media_type || 'text');
+        if (waMsgId && dupMsgByWaId.get(targetCust, waMsgId)) continue;
+        if (!waMsgId && dupMsgExact.get(targetCust, dir, body, createdAt, mediaType)) continue;
+        insertMsgAuto.run(
+          targetCust,
+          dir,
+          body,
+          remapMediaUrl(m.media_url),
+          mediaType,
+          String(m.media_name || ''),
+          String(m.media_mime || ''),
+          waMsgId,
+          Number(m.wa_timestamp || 0),
+          Number(m.is_deleted_remote || 0),
+          String(m.deleted_at || ''),
+          Number(m.is_edited || 0),
+          String(m.original_body || ''),
+          String(m.edit_history_json || ''),
+          Number(m.is_history || 0),
+          String(m.ai_analysis_json || ''),
+          String(m.status || (dir === 'out' ? 'sent' : 'received')),
+          Number(m.is_ai || 0),
+          Number(m.is_demo || 0),
+          createdAt
+        );
+        stats.messages++;
+      }
+    }
+
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+
+  return { ok: true, mode, stats };
 }

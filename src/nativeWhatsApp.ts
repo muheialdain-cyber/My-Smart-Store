@@ -424,3 +424,61 @@ export function startNativeIncomingBridge(onMessage: (msg: IncomingNativeMessage
     listenerHandle?.remove?.();
   };
 }
+
+export function getNativeEngineUrl(): string {
+  return cachedEngineUrl;
+}
+
+export async function fetchNativeMediaAsBase64(mediaUrl: string): Promise<{
+  filename: string;
+  mime: string;
+  size: number;
+  base64: string;
+} | null> {
+  if (!mediaUrl) return null;
+  try {
+    const urlNoQuery = mediaUrl.split('?')[0];
+    const match = urlNoQuery.match(/\/wa\/media\/([^/]+)$/);
+    const filename = match ? decodeURIComponent(match[1]) : urlNoQuery.split('/').pop() || '';
+    if (!filename) return null;
+    const res = await fetch(mediaUrl);
+    if (!res.ok) return null;
+    const blob = await res.blob();
+    if (blob.size > 8 * 1024 * 1024) return null;
+    const base64 = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const s = String(reader.result || '');
+        const idx = s.indexOf(';base64,');
+        resolve(idx >= 0 ? s.slice(idx + 8) : s);
+      };
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(blob);
+    });
+    return {
+      filename,
+      mime: blob.type || 'application/octet-stream',
+      size: blob.size,
+      base64,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function restoreNativeMediaFile(filename: string, base64: string): Promise<string | null> {
+  try {
+    const eng = await ensureNativeEngine();
+    const baseUrl = eng.url || cachedEngineUrl;
+    const res = await fetch(`${baseUrl}/wa/media-restore`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ filename, base64 }),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return data?.mediaUrl || null;
+  } catch {
+    return null;
+  }
+}

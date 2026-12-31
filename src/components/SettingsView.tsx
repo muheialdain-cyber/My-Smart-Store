@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   QrCode,
   Wifi,
@@ -12,6 +12,10 @@ import {
   Check,
   Link2,
   ExternalLink,
+  Download,
+  Upload,
+  Database,
+  AlertTriangle,
 } from 'lucide-react';
 import { SettingsMap, WhatsAppStatus } from '../types';
 import { apiFetch, getServerUrl, setServerUrl, isStaticPreviewMode, copyTextSafe } from '../api';
@@ -41,6 +45,16 @@ export default function SettingsView({ onGlobalRefresh }: Props) {
   const [serverInput, setServerInput] = useState(getServerUrl());
   const [serverMsg, setServerMsg] = useState('');
   const [showServerConfig, setShowServerConfig] = useState(Boolean(getServerUrl()));
+
+  // Backup & Restore state
+  const backupFileRef = useRef<HTMLInputElement | null>(null);
+  const [backupBusy, setBackupBusy] = useState(false);
+  const [backupMsg, setBackupMsg] = useState('');
+  const [backupErr, setBackupErr] = useState('');
+  const [restorePayload, setRestorePayload] = useState<any>(null);
+  const [restorePreview, setRestorePreview] = useState<any>(null);
+  const [restoreMode, setRestoreMode] = useState<'merge' | 'replace'>('merge');
+  const [restoreSettings, setRestoreSettings] = useState(true);
 
   async function load() {
     const [s, w] = await Promise.all([
@@ -172,10 +186,133 @@ export default function SettingsView({ onGlobalRefresh }: Props) {
   }
 
   async function handleResetStore() {
-    if (!confirm('هل تريد مسح جميع بيانات الزبائن والطلبات والبدء من الصفر؟ لا يمكن التراجع عن هذه الخطوة.')) return;
+    if (!confirm('هل تريد مسح جميع بيانات الزبائن والطلبات والبدء من الصفر؟ يُنصح بتصدير نسخة احتياطية أولاً.')) return;
     await apiFetch('/api/store/reset', { method: 'POST' });
     setSavedMsg('تمت إعادة ضبط بيانات المتجر بنجاح ✓');
     onGlobalRefresh();
+  }
+
+  async function handleExportBackup() {
+    setBackupBusy(true);
+    setBackupErr('');
+    setBackupMsg('');
+    try {
+      const backup = await apiFetch<any>('/api/backup/export');
+      const dateTag = new Date().toISOString().slice(0, 10);
+      const fileName = `my-smart-store-backup-${dateTag}.json`;
+      const jsonText = JSON.stringify(backup, null, 2);
+      const blob = new Blob([jsonText], { type: 'application/json;charset=utf-8' });
+
+      let sharedOk = false;
+      if (onAndroid && typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+        try {
+          const file = new File([blob], fileName, { type: 'application/json' });
+          if (!navigator.canShare || navigator.canShare({ files: [file] })) {
+            await navigator.share({
+              title: 'نسخة احتياطية - متجري الذكي',
+              text: 'ملف النسخة الاحتياطية الكاملة لمتجري الذكي',
+              files: [file],
+            });
+            sharedOk = true;
+          }
+        } catch (err: any) {
+          if (err?.name === 'AbortError') {
+            return;
+          }
+        }
+      }
+
+      if (!sharedOk) {
+        const customBase = getServerUrl();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = fileName;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 5000);
+        if (onAndroid && customBase) {
+          // Provide direct server download link fallback if WebView ignores blob download
+          setTimeout(() => {
+            try {
+              window.open(`${customBase}/api/backup/export?download=1`, '_blank');
+            } catch {
+              // ignore
+            }
+          }, 300);
+        }
+      }
+
+      const c = backup?.counts || {};
+      setBackupMsg(
+        `تم تجهيز النسخة الاحتياطية بنجاح ✓ (${c.customers || 0} جهة اتصال، ${c.messages || 0} رسالة، ${c.order_items || 0} طلب، ${c.mediaFiles || 0} وسائط)`
+      );
+    } catch (err: any) {
+      setBackupErr(err.message || 'تعذر تصدير النسخة الاحتياطية');
+    } finally {
+      setBackupBusy(false);
+    }
+  }
+
+  async function handleSelectBackupFile(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setBackupBusy(true);
+    setBackupErr('');
+    setBackupMsg('');
+    setRestorePreview(null);
+    setRestorePayload(null);
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const preview = await apiFetch<any>('/api/backup/restore', {
+        method: 'POST',
+        body: JSON.stringify({ backup: parsed, previewOnly: true }),
+      });
+      setRestorePayload(parsed);
+      setRestorePreview(preview);
+    } catch (err: any) {
+      setBackupErr(err.message || 'ملف النسخة الاحتياطية غير صالح');
+    } finally {
+      setBackupBusy(false);
+    }
+  }
+
+  async function handleConfirmRestore() {
+    if (!restorePayload) return;
+    if (
+      restoreMode === 'replace' &&
+      !confirm('سيتم مسح البيانات الحالية واستبدالها بالكامل بمحتوى النسخة الاحتياطية. هل تريد المتابعة؟')
+    ) {
+      return;
+    }
+    setBackupBusy(true);
+    setBackupErr('');
+    setBackupMsg('');
+    try {
+      const res = await apiFetch<any>('/api/backup/restore', {
+        method: 'POST',
+        body: JSON.stringify({
+          backup: restorePayload,
+          mode: restoreMode,
+          restoreSettings,
+        }),
+      });
+      const st = res?.stats || {};
+      setRestorePayload(null);
+      setRestorePreview(null);
+      setBackupMsg(
+        `تمت الاستعادة بنجاح (${restoreMode === 'merge' ? 'دمج ذكي' : 'استبدال كامل'}) ✓ — ${st.customers || 0} جهة اتصال، ${st.messages || 0} رسالة، ${st.order_items || 0} طلب، ${st.mediaRestored || 0} وسائط`
+      );
+      await load();
+      onGlobalRefresh();
+    } catch (err: any) {
+      setBackupErr(err.message || 'فشل استعادة النسخة الاحتياطية');
+    } finally {
+      setBackupBusy(false);
+    }
   }
 
   if (!settings || !wa) return <div className="p-8 text-center text-slate-400">جاري تحميل الإعدادات...</div>;
@@ -625,6 +762,160 @@ export default function SettingsView({ onGlobalRefresh }: Props) {
           </button>
         </div>
       </form>
+
+      {/* Full Backup & Restore Card (PC <-> Android portable) */}
+      <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-5 sm:p-6 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3 pb-3 border-b border-slate-100">
+          <div className="flex items-center gap-3">
+            <div className="w-11 h-11 rounded-2xl bg-indigo-100 text-indigo-700 flex items-center justify-center shrink-0">
+              <Database className="w-5 h-5" />
+            </div>
+            <div>
+              <h2 className="font-extrabold text-base text-slate-900">النسخ الاحتياطي والاستعادة الكاملة</h2>
+              <p className="text-xs text-slate-500">
+                حفظ واستعادة جميع المحادثات والصور والوسائط وسلات الزبائن والتجار والدفعات والإعدادات في ملف واحد يتنقل بين الكمبيوتر وتطبيق الأندرويد.
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <input
+          ref={backupFileRef}
+          type="file"
+          accept=".json,application/json"
+          onChange={handleSelectBackupFile}
+          className="hidden"
+        />
+
+        <div className="flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            disabled={backupBusy}
+            onClick={handleExportBackup}
+            className="flex items-center gap-2 bg-indigo-600 hover:bg-indigo-700 text-white px-5 py-2.5 rounded-xl font-bold text-sm shadow-sm cursor-pointer disabled:opacity-50"
+          >
+            <Download className="w-4 h-4" />
+            {backupBusy ? 'جاري التجهيز...' : 'تصدير نسخة احتياطية كاملة (.json)'}
+          </button>
+
+          <button
+            type="button"
+            disabled={backupBusy}
+            onClick={() => backupFileRef.current?.click()}
+            className="flex items-center gap-2 bg-slate-100 hover:bg-slate-200 text-slate-800 px-5 py-2.5 rounded-xl font-bold text-sm cursor-pointer disabled:opacity-50"
+          >
+            <Upload className="w-4 h-4" />
+            اختيار ملف نسخة للاستعادة
+          </button>
+        </div>
+
+        {restorePreview && (
+          <div className="rounded-2xl border border-indigo-200 bg-indigo-50/70 p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-sm font-extrabold text-indigo-950">معاينة النسخة الاحتياطية المختارة</div>
+              {restorePreview.exportedAt && (
+                <span className="text-[11px] font-bold text-indigo-700">
+                  تاريخ التصدير: {new Date(restorePreview.exportedAt).toLocaleString('ar-YE')} ({restorePreview.source === 'android' ? 'أندرويد' : 'كمبيوتر/متصفح'})
+                </span>
+              )}
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+              <div className="bg-white rounded-xl p-2.5 border border-indigo-100">
+                <span className="text-slate-500 block">جهات الاتصال</span>
+                <strong className="text-slate-900">{restorePreview.counts?.customers || 0}</strong>
+              </div>
+              <div className="bg-white rounded-xl p-2.5 border border-indigo-100">
+                <span className="text-slate-500 block">الرسائل المؤرشفة</span>
+                <strong className="text-slate-900">{restorePreview.counts?.messages || 0}</strong>
+              </div>
+              <div className="bg-white rounded-xl p-2.5 border border-indigo-100">
+                <span className="text-slate-500 block">الطلبات / القطع</span>
+                <strong className="text-slate-900">{restorePreview.counts?.order_items || 0}</strong>
+              </div>
+              <div className="bg-white rounded-xl p-2.5 border border-indigo-100">
+                <span className="text-slate-500 block">الصور والوسائط</span>
+                <strong className="text-slate-900">{restorePreview.counts?.mediaFiles || 0}</strong>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => setRestoreMode('merge')}
+                className={`text-right p-3 rounded-xl border text-xs cursor-pointer transition ${
+                  restoreMode === 'merge'
+                    ? 'bg-white border-indigo-500 ring-2 ring-indigo-200 text-indigo-950 font-bold'
+                    : 'bg-white/60 border-slate-200 text-slate-600'
+                }`}
+              >
+                <div className="font-extrabold">دمج ذكي مع البيانات الحالية (آمن)</div>
+                <div className="text-[11px] font-normal text-slate-500 mt-0.5">يضيف المحادثات والطلبات الجديدة فقط مع منع التكرار</div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setRestoreMode('replace')}
+                className={`text-right p-3 rounded-xl border text-xs cursor-pointer transition ${
+                  restoreMode === 'replace'
+                    ? 'bg-white border-rose-500 ring-2 ring-rose-200 text-rose-950 font-bold'
+                    : 'bg-white/60 border-slate-200 text-slate-600'
+                }`}
+              >
+                <div className="font-extrabold flex items-center gap-1">
+                  <AlertTriangle className="w-3.5 h-3.5 text-rose-600" />
+                  استبدال كامل للبيانات
+                </div>
+                <div className="text-[11px] font-normal text-slate-500 mt-0.5">يمسح البيانات الحالية ويعيد بناء المتجر مطابقاً للنسخة</div>
+              </button>
+            </div>
+
+            <label className="flex items-center gap-2 text-xs font-bold text-slate-700 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={restoreSettings}
+                onChange={(e) => setRestoreSettings(e.target.checked)}
+                className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+              />
+              استعادة الإعدادات أيضاً (أسعار الصرف، العمولة، مفتاح Gemini)
+            </label>
+
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <button
+                type="button"
+                disabled={backupBusy}
+                onClick={handleConfirmRestore}
+                className="bg-emerald-600 hover:bg-emerald-700 text-white px-5 py-2 rounded-xl text-xs font-extrabold cursor-pointer disabled:opacity-50"
+              >
+                {backupBusy ? 'جاري الاستعادة...' : 'تأكيد الاستعادة الآن'}
+              </button>
+              <button
+                type="button"
+                disabled={backupBusy}
+                onClick={() => {
+                  setRestorePayload(null);
+                  setRestorePreview(null);
+                }}
+                className="bg-white hover:bg-slate-100 text-slate-600 border border-slate-200 px-4 py-2 rounded-xl text-xs font-bold cursor-pointer"
+              >
+                إلغاء
+              </button>
+            </div>
+          </div>
+        )}
+
+        {backupMsg && (
+          <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-bold flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+            <span>{backupMsg}</span>
+          </div>
+        )}
+        {backupErr && (
+          <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs font-bold">
+            {backupErr}
+          </div>
+        )}
+      </div>
     </div>
   );
 }

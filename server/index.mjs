@@ -18,6 +18,9 @@ import {
   getCustomerSummary,
   clearDemoData,
   resetAllStoreData,
+  summarizeBackupPayload,
+  exportFullBackup,
+  restoreFullBackup,
 } from './db.mjs';
 import { calculateSheinPricing, buildQuoteReplyAr, buildInvoiceTextAr, formatDualPrice } from './pricing.mjs';
 import { lookupSheinProduct } from './shein.mjs';
@@ -27,7 +30,7 @@ import { classifyContactFromContent } from './classifier.mjs';
 
 const app = express();
 app.use(cors());
-app.use(express.json({ limit: '15mb' }));
+app.use(express.json({ limit: '60mb' }));
 app.use('/uploads', express.static(UPLOADS_DIR));
 
 const storage = multer.diskStorage({
@@ -240,6 +243,7 @@ app.post('/api/whatsapp/simulate', upload.single('image'), async (req, res) => {
 
 // ===================== CHATS, FULL ARCHIVE & IMPORT =====================
 const memUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 15 * 1024 * 1024 } });
+const backupUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 60 * 1024 * 1024 } });
 
 app.get('/api/archive/stats', (req, res) => {
   const row = db
@@ -961,6 +965,52 @@ app.post('/api/demo/clear', (req, res) => {
 app.post('/api/store/reset', (req, res) => {
   resetAllStoreData();
   res.json({ ok: true });
+});
+
+// ===================== BACKUP & RESTORE =====================
+app.get('/api/backup/export', (req, res) => {
+  try {
+    const backup = exportFullBackup();
+    if (req.query.download === '1' || req.query.download === 'true') {
+      const dateTag = new Date().toISOString().slice(0, 10);
+      res.setHeader('Content-Disposition', `attachment; filename="my-smart-store-backup-${dateTag}.json"`);
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      return res.send(JSON.stringify(backup));
+    }
+    res.json(backup);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/backup/restore', backupUpload.single('file'), (req, res) => {
+  try {
+    let payload = null;
+    if (req.file) {
+      payload = JSON.parse(req.file.buffer.toString('utf8'));
+    } else if (req.body?.backup) {
+      payload = typeof req.body.backup === 'string' ? JSON.parse(req.body.backup) : req.body.backup;
+    } else if (req.body && (req.body.data || req.body.format === 'my-smart-store-backup')) {
+      payload = req.body;
+    }
+
+    if (!payload) {
+      return res.status(400).json({ error: 'لم يتم إرفاق ملف نسخة احتياطية صالح' });
+    }
+
+    const previewOnly = req.body?.previewOnly === true || req.body?.previewOnly === 'true';
+    if (previewOnly) {
+      const summary = summarizeBackupPayload(payload);
+      return res.json({ ok: true, preview: true, ...summary });
+    }
+
+    const mode = req.body?.mode === 'merge' ? 'merge' : 'replace';
+    const restoreSettings = !(req.body?.restoreSettings === false || req.body?.restoreSettings === 'false');
+    const result = restoreFullBackup(payload, { mode, restoreSettings });
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: err.message || 'تعذر استعادة النسخة الاحتياطية' });
+  }
 });
 
 // Serve built React frontend

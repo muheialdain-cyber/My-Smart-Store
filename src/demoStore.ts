@@ -16,6 +16,8 @@ import {
   requestNativeQrConnect,
   disconnectNativeWhatsApp,
   sendNativeWhatsAppMessage,
+  fetchNativeMediaAsBase64,
+  restoreNativeMediaFile,
   IncomingNativeMessage,
 } from './nativeWhatsApp';
 import { parseWhatsAppExportText } from './utils/whatsappExportParser';
@@ -666,6 +668,294 @@ export async function handleDemoRequest(url: string, options: RequestInit = {}):
     fresh.settings = st.settings;
     saveState(fresh);
     return { ok: true };
+  }
+
+  if (pathname === '/api/backup/export') {
+    const mediaUrls = new Set<string>();
+    for (const m of st.messages) {
+      if (m.media_url && /\/wa\/media\//.test(m.media_url)) mediaUrls.add(m.media_url);
+    }
+    for (const it of st.items) {
+      if (it.image_url && /\/wa\/media\//.test(it.image_url)) mediaUrls.add(it.image_url);
+    }
+    for (const ci of st.catalog) {
+      if (ci.image_url && /\/wa\/media\//.test(ci.image_url)) mediaUrls.add(ci.image_url);
+    }
+    const mediaFiles: Array<{ filename: string; mime: string; size: number; base64: string }> = [];
+    const seenFilenames = new Set<string>();
+    if (onAndroid) {
+      for (const u of mediaUrls) {
+        const fetched = await fetchNativeMediaAsBase64(u);
+        if (fetched && !seenFilenames.has(fetched.filename)) {
+          seenFilenames.add(fetched.filename);
+          mediaFiles.push(fetched);
+        }
+      }
+    }
+    return {
+      format: 'my-smart-store-backup',
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      source: onAndroid ? 'android' : 'browser',
+      counts: {
+        customers: st.customers.length,
+        catalog_items: st.catalog.length,
+        batches: st.batches.length,
+        order_items: st.items.length,
+        payments: st.payments.length,
+        messages: st.messages.length,
+        mediaFiles: mediaFiles.length,
+      },
+      data: {
+        settings: st.settings,
+        customers: st.customers,
+        catalog_items: st.catalog,
+        batches: st.batches,
+        order_items: st.items,
+        payments: st.payments,
+        messages: st.messages,
+      },
+      mediaFiles,
+    };
+  }
+
+  if (pathname === '/api/backup/restore' && method === 'POST') {
+    let payload: any = body?.backup || body;
+    if (typeof payload === 'string') payload = JSON.parse(payload);
+    const raw = payload?.data && typeof payload.data === 'object' ? payload.data : payload;
+    if (!raw || typeof raw !== 'object' || (!Array.isArray(raw.customers) && !Array.isArray(raw.messages))) {
+      throw new Error('ملف النسخة الاحتياطية غير صالح أو تالف');
+    }
+
+    const inCustomers: any[] = Array.isArray(raw.customers) ? raw.customers : [];
+    const inCatalog: any[] = Array.isArray(raw.catalog_items)
+      ? raw.catalog_items
+      : Array.isArray(raw.catalog)
+      ? raw.catalog
+      : [];
+    const inBatches: any[] = Array.isArray(raw.batches) ? raw.batches : [];
+    const inItems: any[] = Array.isArray(raw.order_items)
+      ? raw.order_items
+      : Array.isArray(raw.items)
+      ? raw.items
+      : [];
+    const inPayments: any[] = Array.isArray(raw.payments) ? raw.payments : [];
+    const inMessages: any[] = Array.isArray(raw.messages) ? raw.messages : [];
+    const inMediaFiles: any[] = Array.isArray(payload?.mediaFiles) ? payload.mediaFiles : [];
+
+    if (body?.previewOnly) {
+      return {
+        ok: true,
+        preview: true,
+        format: payload?.format || 'my-smart-store-backup',
+        version: Number(payload?.version || 1),
+        exportedAt: payload?.exportedAt || '',
+        source: payload?.source || 'unknown',
+        counts: {
+          customers: inCustomers.length,
+          catalog_items: inCatalog.length,
+          batches: inBatches.length,
+          order_items: inItems.length,
+          payments: inPayments.length,
+          messages: inMessages.length,
+          mediaFiles: inMediaFiles.length,
+          hasSettings: Boolean(raw.settings),
+        },
+      };
+    }
+
+    const mode = body?.mode === 'merge' ? 'merge' : 'replace';
+    const restoreSettings = body?.restoreSettings !== false;
+    const restoredUrlMap = new Map<string, string>();
+    let mediaRestored = 0;
+
+    for (const mf of inMediaFiles) {
+      const fname = String(mf?.filename || '').split('/').pop()?.trim() || '';
+      const b64 = String(mf?.base64 || '').trim();
+      if (!fname || !b64) continue;
+      if (onAndroid) {
+        const newUrl = await restoreNativeMediaFile(fname, b64);
+        if (newUrl) {
+          restoredUrlMap.set(fname, newUrl);
+          mediaRestored++;
+        }
+      } else if (b64.length < 700000) {
+        const mime = mf.mime || 'image/jpeg';
+        restoredUrlMap.set(fname, b64.startsWith('data:') ? b64 : `data:${mime};base64,${b64}`);
+        mediaRestored++;
+      }
+    }
+
+    const extractName = (u: string) => {
+      const clean = String(u || '').split('?')[0];
+      if (clean.startsWith('/uploads/')) return clean.slice('/uploads/'.length).split('/').pop() || '';
+      const m = clean.match(/\/wa\/media\/([^/]+)$/);
+      return m ? m[1] : '';
+    };
+    const remapMedia = (u: unknown) => {
+      const url = String(u || '').trim();
+      if (!url || url.startsWith('data:')) return url;
+      const fn = extractName(url);
+      if (fn && restoredUrlMap.has(fn)) return restoredUrlMap.get(fn)!;
+      return url;
+    };
+    const cleanDigits = (v: unknown) =>
+      String(v || '')
+        .replace(/@.*$/, '')
+        .replace(/\D+/g, '')
+        .replace(/^00/, '');
+
+    const stats = {
+      customers: 0,
+      catalog_items: 0,
+      batches: 0,
+      order_items: 0,
+      payments: 0,
+      messages: 0,
+      mediaRestored,
+    };
+
+    if (restoreSettings && raw.settings) {
+      st.settings = { ...st.settings, ...raw.settings };
+    }
+
+    if (mode === 'replace') {
+      st.customers = inCustomers.map((c) => {
+        stats.customers++;
+        const ct: ContactType = ['customer', 'supplier', 'other'].includes(c.contact_type) ? c.contact_type : 'customer';
+        return {
+          ...c,
+          id: Number(c.id),
+          phone: cleanDigits(c.phone) || String(c.phone || `restored_${c.id}`),
+          bag_number: c.bag_number !== null && c.bag_number !== undefined && Number(c.bag_number) > 0 ? Number(c.bag_number) : null,
+          contact_type: ct,
+          classification_source: c.classification_source === 'manual' ? 'manual' : 'auto',
+          ai_enabled: c.ai_enabled !== undefined ? Number(c.ai_enabled) : ct === 'customer' ? 1 : 0,
+        };
+      });
+      st.catalog = inCatalog.map((ci) => {
+        stats.catalog_items++;
+        return { ...ci, id: Number(ci.id), image_url: remapMedia(ci.image_url) };
+      });
+      st.batches = inBatches.map((b) => {
+        stats.batches++;
+        return { ...b, id: Number(b.id) };
+      });
+      st.items = inItems.map((oi) => {
+        stats.order_items++;
+        return { ...oi, id: Number(oi.id), customer_id: Number(oi.customer_id), image_url: remapMedia(oi.image_url) };
+      });
+      st.payments = inPayments.map((p) => {
+        stats.payments++;
+        return { ...p, id: Number(p.id), customer_id: Number(p.customer_id) };
+      });
+      st.messages = inMessages.map((m) => {
+        stats.messages++;
+        return { ...m, id: Number(m.id), customer_id: Number(m.customer_id), media_url: remapMedia(m.media_url) };
+      });
+    } else {
+      const custIdMap = new Map<number, number>();
+      for (const c of inCustomers) {
+        const phone = cleanDigits(c.phone) || String(c.phone || '');
+        const existing = st.customers.find((x) => (phone && x.phone === phone) || (c.jid && x.jid === c.jid));
+        const ct: ContactType = ['customer', 'supplier', 'other'].includes(c.contact_type) ? c.contact_type : 'customer';
+        if (existing) {
+          custIdMap.set(Number(c.id), existing.id);
+          if (c.classification_source === 'manual' && existing.classification_source !== 'manual') {
+            reclassifyLocalContact(st, existing, ct, 'manual');
+          }
+          continue;
+        }
+        const newId = ++st.nextId;
+        let bagNum = c.bag_number !== null && c.bag_number !== undefined && Number(c.bag_number) > 0 ? Number(c.bag_number) : null;
+        if (bagNum !== null && st.customers.some((x) => x.bag_number === bagNum)) {
+          bagNum = nextBagNum(st);
+        }
+        if (ct === 'customer' && !bagNum) bagNum = nextBagNum(st);
+        st.customers.push({
+          id: newId,
+          phone: phone || `merged_${newId}`,
+          jid: c.jid || '',
+          name: String(c.name || `جهة #${bagNum || newId}`),
+          bag_number: bagNum,
+          city: String(c.city || ''),
+          notes: String(c.notes || ''),
+          ai_enabled: c.ai_enabled !== undefined ? Number(c.ai_enabled) : ct === 'customer' ? 1 : 0,
+          contact_type: ct,
+          classification_source: c.classification_source === 'manual' ? 'manual' : 'auto',
+          created_at: c.created_at || nowStr(),
+          updated_at: c.updated_at || nowStr(),
+        });
+        custIdMap.set(Number(c.id), newId);
+        stats.customers++;
+      }
+
+      for (const ci of inCatalog) {
+        if (st.catalog.some((x) => x.title === ci.title && x.supplier_name === ci.supplier_name && x.sku === (ci.sku || ''))) {
+          continue;
+        }
+        st.catalog.push({ ...ci, id: ++st.nextId, image_url: remapMedia(ci.image_url) });
+        stats.catalog_items++;
+      }
+
+      const batchIdMap = new Map<number, number>();
+      for (const b of inBatches) {
+        const ex = st.batches.find((x) => x.name === b.name && x.created_at === b.created_at);
+        if (ex) {
+          batchIdMap.set(Number(b.id), ex.id);
+          continue;
+        }
+        const nid = ++st.nextId;
+        st.batches.push({ ...b, id: nid, items: [] });
+        batchIdMap.set(Number(b.id), nid);
+        stats.batches++;
+      }
+
+      for (const oi of inItems) {
+        const cid = custIdMap.get(Number(oi.customer_id));
+        if (!cid) continue;
+        if (st.items.some((x) => x.customer_id === cid && x.title === oi.title && x.created_at === oi.created_at)) continue;
+        st.items.push({
+          ...oi,
+          id: ++st.nextId,
+          customer_id: cid,
+          batch_id: oi.batch_id ? batchIdMap.get(Number(oi.batch_id)) ?? null : null,
+          image_url: remapMedia(oi.image_url),
+        });
+        stats.order_items++;
+      }
+
+      for (const p of inPayments) {
+        const cid = custIdMap.get(Number(p.customer_id));
+        if (!cid) continue;
+        if (st.payments.some((x) => x.customer_id === cid && x.amount_sar === p.amount_sar && x.created_at === p.created_at)) continue;
+        st.payments.push({ ...p, id: ++st.nextId, customer_id: cid });
+        stats.payments++;
+      }
+
+      for (const m of inMessages) {
+        const cid = custIdMap.get(Number(m.customer_id));
+        if (!cid) continue;
+        if (m.wa_msg_id && st.messages.some((x) => x.customer_id === cid && x.wa_msg_id === m.wa_msg_id)) continue;
+        if (!m.wa_msg_id && st.messages.some((x) => x.customer_id === cid && x.direction === m.direction && x.body === m.body && x.created_at === m.created_at)) {
+          continue;
+        }
+        st.messages.push({ ...m, id: ++st.nextId, customer_id: cid, media_url: remapMedia(m.media_url) });
+        stats.messages++;
+      }
+    }
+
+    const allIds = [
+      ...st.customers.map((x) => Number(x.id || 0)),
+      ...st.catalog.map((x) => Number(x.id || 0)),
+      ...st.batches.map((x) => Number(x.id || 0)),
+      ...st.items.map((x) => Number(x.id || 0)),
+      ...st.payments.map((x) => Number(x.id || 0)),
+      ...st.messages.map((x) => Number(x.id || 0)),
+    ];
+    st.nextId = Math.max(st.nextId, 1, ...allIds) + 1;
+    saveState(st);
+    return { ok: true, mode, stats };
   }
 
   if (pathname === '/api/shein/lookup') {
