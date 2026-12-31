@@ -22,9 +22,14 @@ import {
   History,
   Maximize2,
   Store,
+  Sparkles,
+  ExternalLink,
+  Loader2,
+  ShoppingCart,
 } from 'lucide-react';
-import { Customer, ChatMessage, ArchiveStats } from '../types';
+import { Customer, ChatMessage, ArchiveStats, CatalogItem } from '../types';
 import { apiFetch, fmtSar, fmtYer, openWhatsAppDirect } from '../api';
+import { buildSheinSearchUrl } from '../utils/geminiClient';
 
 interface Props {
   onGlobalRefresh: () => void;
@@ -97,6 +102,10 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
   // Inline quick Red Price modal for quoted items
   const [quickRedVal, setQuickRedVal] = useState('');
   const [pricingItemId, setPricingItemId] = useState<number | null>(null);
+  const [catalogItems, setCatalogItems] = useState<CatalogItem[]>([]);
+  const [selectedCatalogByItem, setSelectedCatalogByItem] = useState<Record<number, string>>({});
+  const [imageInsights, setImageInsights] = useState<Record<number, any>>({});
+  const [analyzingMsgId, setAnalyzingMsgId] = useState<number | null>(null);
 
   const endRef = useRef<HTMLDivElement>(null);
 
@@ -128,6 +137,10 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
     });
     setDraftEdits(edits);
   }
+
+  useEffect(() => {
+    apiFetch<CatalogItem[]>('/api/catalog').then(setCatalogItems).catch(() => {});
+  }, []);
 
   useEffect(() => {
     loadChats(searchQuery, chatFilter, contactTypeTab);
@@ -284,17 +297,58 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
     }
   }
 
-  async function handleApplyRedPriceToQuoted(itemId: number, draftMsgId: number) {
+  async function handleApplyRedPriceToQuoted(itemId: number, draftMsgId: number, alsoConfirm = false) {
     const red = Number(quickRedVal);
     if (!red || red <= 0) return;
     const updated = await apiFetch(`/api/order-items/${itemId}`, {
       method: 'PATCH',
-      body: JSON.stringify({ red_price_sar: red }),
+      body: JSON.stringify({
+        red_price_sar: red,
+        ...(alsoConfirm ? { status: 'confirmed' } : {}),
+      }),
     });
-    const newReply = `أهلاً بكِ يا غالية 🌸\n🛍️ المنتج: ${updated.title}\n❤️ السعر الأحمر: ${updated.red_price_sar} ر.س\n💰 السعر النهائي شامل العمولة والشحن: *${fmtSar(updated.unit_sell_sar)} (${fmtYer(updated.unit_sell_yer)})*\n\nإذا تحبي أضيفه لسلتك ردي بـ *«اعتمدي»* مع المقاس واللون ✨`;
+    const newReply = alsoConfirm
+      ? `تم اعتماد وإضافة *${updated.title}* إلى سلتك يا غالية ✅🌸\n❤️ السعر الأحمر: ${updated.red_price_sar} ر.س\n💵 السعر النهائي شامل العمولة والشحن: *${fmtSar(updated.unit_sell_sar)} (${fmtYer(updated.unit_sell_yer)})*`
+      : `أهلاً بكِ يا غالية 🌸\n🛍️ المنتج: ${updated.title}\n❤️ السعر الأحمر: ${updated.red_price_sar} ر.س\n💰 السعر النهائي شامل العمولة والشحن: *${fmtSar(updated.unit_sell_sar)} (${fmtYer(updated.unit_sell_yer)})*\n\nإذا تحبي أضيفه لسلتك ردي بـ *«اعتمدي»* مع المقاس واللون ✨`;
     setDraftEdits((prev) => ({ ...prev, [draftMsgId]: newReply }));
     setPricingItemId(null);
     setQuickRedVal('');
+    if (alsoConfirm) onGlobalRefresh();
+  }
+
+  async function handleApplyCatalogToQuoted(itemId: number, draftMsgId: number, alsoConfirm = false) {
+    const catalogId = selectedCatalogByItem[itemId];
+    if (!catalogId) return;
+    const updated = await apiFetch(`/api/order-items/${itemId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        catalog_item_id: Number(catalogId),
+        ...(alsoConfirm ? { status: 'confirmed' } : {}),
+      }),
+    });
+    const newReply = alsoConfirm
+      ? `تم اعتماد وإضافة *${updated.title}* (${updated.supplier_name}) إلى سلتك ✅🌸\n💵 السعر: *${fmtSar(updated.unit_sell_sar)} (${fmtYer(updated.unit_sell_yer)})*`
+      : `أهلاً بكِ يا غالية 🌸\n🛍️ ${updated.title} (${updated.supplier_name})\n💰 السعر: *${fmtSar(updated.unit_sell_sar)} (${fmtYer(updated.unit_sell_yer)})*\n\nإذا تحبي أضيفه لسلتك ردي بـ *«اعتمدي»* فوراً ✨`;
+    setDraftEdits((prev) => ({ ...prev, [draftMsgId]: newReply }));
+    if (alsoConfirm) onGlobalRefresh();
+  }
+
+  async function handleAnalyzeMessageImage(msgId: number) {
+    setAnalyzingMsgId(msgId);
+    try {
+      const res = await apiFetch('/api/ai/analyze-image', {
+        method: 'POST',
+        body: JSON.stringify({ messageId: msgId }),
+      });
+      setImageInsights((prev) => ({ ...prev, [msgId]: res }));
+      // If there's a draft right below this image and Gemini extracted a visible price, offer quick fill
+      const nextDraft = messages.find((m) => m.id > msgId && m.status === 'draft');
+      if (nextDraft && res.suggestedReply && res.pricing) {
+        setDraftEdits((prev) => ({ ...prev, [nextDraft.id]: res.suggestedReply }));
+      }
+    } finally {
+      setAnalyzingMsgId(null);
+    }
   }
 
   function renderMedia(m: ChatMessage) {
@@ -746,15 +800,91 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
 
                         {renderMedia(m)}
 
+                        {m.media_type === 'image' && m.media_url && isIn && (
+                          <div className="mb-2 space-y-1.5">
+                            <button
+                              type="button"
+                              disabled={analyzingMsgId === m.id}
+                              onClick={() => handleAnalyzeMessageImage(m.id)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                            >
+                              {analyzingMsgId === m.id ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : (
+                                <Sparkles className="w-3 h-3" />
+                              )}
+                              {analyzingMsgId === m.id ? 'جاري تحليل الصورة...' : 'تحليل الصورة بالذكاء الاصطناعي'}
+                            </button>
+
+                            {imageInsights[m.id] && (
+                              <div className="p-2 rounded-xl bg-indigo-50/80 border border-indigo-200 text-[11px] text-slate-800 space-y-1">
+                                {imageInsights[m.id].productTitle && (
+                                  <div className="font-bold">
+                                    🛍️ {imageInsights[m.id].productTitle}
+                                    {imageInsights[m.id].sku ? (
+                                      <span className="font-mono text-rose-600 mr-1">({imageInsights[m.id].sku})</span>
+                                    ) : null}
+                                  </div>
+                                )}
+                                {imageInsights[m.id].visualDescriptionAr && (
+                                  <div className="text-slate-600">{imageInsights[m.id].visualDescriptionAr}</div>
+                                )}
+                                {imageInsights[m.id].matchedCatalog && (
+                                  <div className="text-emerald-800 font-bold">
+                                    ✅ مطابق بالكتالوج: {imageInsights[m.id].matchedCatalog.title} ({fmtSar(imageInsights[m.id].matchedCatalog.sell_sar)} / {fmtYer(imageInsights[m.id].matchedCatalog.sell_yer)})
+                                  </div>
+                                )}
+                                <div className="flex flex-wrap items-center gap-2">
+                                  {imageInsights[m.id].sheinSearchUrl && (
+                                    <a
+                                      href={imageInsights[m.id].sheinSearchUrl}
+                                      target="_blank"
+                                      rel="noreferrer"
+                                      className="inline-flex items-center gap-1 text-rose-700 font-bold underline"
+                                    >
+                                      بحث في شي إن <ExternalLink className="w-3 h-3" />
+                                    </a>
+                                  )}
+                                  {imageInsights[m.id].needsGeminiKey && (
+                                    <span className="text-amber-700">أضيفي مفتاح Gemini بالإعدادات لقراءة الصور وتفاصيلها</span>
+                                  )}
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        )}
+
                         {isDraft ? (
                           <div className="space-y-2.5">
                             {parsedAnalysis?.needs_red_price && parsedAnalysis?.quoted_item_id && (
-                              <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-xs">
-                                <div className="font-bold text-rose-800 mb-1.5 flex items-center gap-1">
+                              <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-xs space-y-2">
+                                {(parsedAnalysis.product_title || parsedAnalysis.sku || parsedAnalysis.sheinSearchUrl) && (
+                                  <div className="flex flex-wrap items-center justify-between gap-2 pb-1.5 border-b border-rose-200/70">
+                                    <div className="text-[11px] font-bold text-slate-800 truncate">
+                                      {parsedAnalysis.product_title || 'منتج بانتظار التسعير'}
+                                      {parsedAnalysis.sku ? <span className="font-mono text-rose-600 mr-1">({parsedAnalysis.sku})</span> : null}
+                                    </div>
+                                    {(parsedAnalysis.sheinSearchUrl || parsedAnalysis.sku || parsedAnalysis.product_title) && (
+                                      <a
+                                        href={
+                                          parsedAnalysis.sheinSearchUrl ||
+                                          buildSheinSearchUrl(parsedAnalysis.sku || parsedAnalysis.product_title)
+                                        }
+                                        target="_blank"
+                                        rel="noreferrer"
+                                        className="inline-flex items-center gap-1 bg-white hover:bg-rose-100 text-rose-700 border border-rose-200 px-2 py-1 rounded-lg text-[11px] font-bold shrink-0"
+                                      >
+                                        فتح بحث شي إن <ExternalLink className="w-3 h-3" />
+                                      </a>
+                                    )}
+                                  </div>
+                                )}
+
+                                <div className="font-bold text-rose-800 flex items-center gap-1">
                                   <DollarSign className="w-3.5 h-3.5" />
-                                  أدخلي السعر الأحمر من شي إن لحساب الرد تلقائياً بالريال السعودي واليمني:
+                                  أدخلي السعر الأحمر من شي إن لحساب الرد بالريال السعودي واليمني:
                                 </div>
-                                <div className="flex gap-2">
+                                <div className="flex flex-wrap gap-1.5">
                                   <input
                                     type="number"
                                     step="0.01"
@@ -765,16 +895,60 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
                                       setPricingItemId(parsedAnalysis.quoted_item_id);
                                       setQuickRedVal(e.target.value);
                                     }}
-                                    className="flex-1 bg-white border border-rose-200 rounded-lg px-2.5 py-1.5 text-xs"
+                                    className="flex-1 min-w-[120px] bg-white border border-rose-200 rounded-lg px-2.5 py-1.5 text-xs"
                                   />
                                   <button
                                     type="button"
-                                    onClick={() => handleApplyRedPriceToQuoted(parsedAnalysis.quoted_item_id, m.id)}
-                                    className="bg-rose-600 text-white px-3 py-1.5 rounded-lg font-bold hover:bg-rose-700 cursor-pointer"
+                                    onClick={() => handleApplyRedPriceToQuoted(parsedAnalysis.quoted_item_id, m.id, false)}
+                                    className="bg-rose-600 text-white px-2.5 py-1.5 rounded-lg font-bold hover:bg-rose-700 cursor-pointer"
                                   >
                                     احسبي وحدّثي الرد
                                   </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleApplyRedPriceToQuoted(parsedAnalysis.quoted_item_id, m.id, true)}
+                                    className="bg-emerald-600 text-white px-2.5 py-1.5 rounded-lg font-bold hover:bg-emerald-700 cursor-pointer inline-flex items-center gap-1"
+                                  >
+                                    <ShoppingCart className="w-3 h-3" />
+                                    تسعير + للسلة
+                                  </button>
                                 </div>
+
+                                {catalogItems.length > 0 && (
+                                  <div className="pt-1.5 border-t border-rose-200/70 space-y-1">
+                                    <div className="text-[11px] font-bold text-purple-900 flex items-center gap-1">
+                                      <Store className="w-3 h-3" />
+                                      أو اختاري المنتج مباشرة من كتالوج التجار:
+                                    </div>
+                                    <div className="flex flex-wrap gap-1.5">
+                                      <select
+                                        value={selectedCatalogByItem[parsedAnalysis.quoted_item_id] || ''}
+                                        onChange={(e) =>
+                                          setSelectedCatalogByItem((prev) => ({
+                                            ...prev,
+                                            [parsedAnalysis.quoted_item_id]: e.target.value,
+                                          }))
+                                        }
+                                        className="flex-1 min-w-[140px] bg-white border border-purple-200 rounded-lg px-2 py-1 text-[11px]"
+                                      >
+                                        <option value="">-- اختاري من الكتالوج --</option>
+                                        {catalogItems.map((ci) => (
+                                          <option key={ci.id} value={ci.id}>
+                                            {ci.title} ({ci.supplier_name}) — {ci.sell_sar} ر.س
+                                          </option>
+                                        ))}
+                                      </select>
+                                      <button
+                                        type="button"
+                                        disabled={!selectedCatalogByItem[parsedAnalysis.quoted_item_id]}
+                                        onClick={() => handleApplyCatalogToQuoted(parsedAnalysis.quoted_item_id, m.id, true)}
+                                        className="bg-purple-600 hover:bg-purple-700 text-white px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer disabled:opacity-40"
+                                      >
+                                        تطبيق وإضافة للسلة
+                                      </button>
+                                    </div>
+                                  </div>
+                                )}
                               </div>
                             )}
 

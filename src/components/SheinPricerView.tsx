@@ -8,6 +8,8 @@ import {
   ExternalLink,
   AlertTriangle,
   Check,
+  ImagePlus,
+  Loader2,
 } from 'lucide-react';
 import { Customer } from '../types';
 import { apiFetch, fmtSar, fmtYer, openWhatsAppDirect } from '../api';
@@ -27,6 +29,8 @@ export default function SheinPricerView({ onGlobalRefresh }: Props) {
   const [sku, setSku] = useState('');
   const [imageUrl, setImageUrl] = useState('');
   const [loading, setLoading] = useState(false);
+  const [aiImageLoading, setAiImageLoading] = useState(false);
+  const [aiInsight, setAiInsight] = useState<any>(null);
   const [result, setResult] = useState<any>(null);
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [selectedCustomerId, setSelectedCustomerId] = useState('');
@@ -40,31 +44,88 @@ export default function SheinPricerView({ onGlobalRefresh }: Props) {
     });
   }, []);
 
-  async function handleLookup(e: React.FormEvent) {
-    e.preventDefault();
+  async function runLookup(overrides?: { redPrice?: number; skuVal?: string; urlVal?: string; titleVal?: string; queryVal?: string; curr?: 'SAR' | 'USD'; qty?: number }) {
     setLoading(true);
     setSavedNotice('');
     try {
-      const isUrl = /^https?:\/\//i.test(urlOrSku.trim());
+      const targetInput = overrides?.urlVal ?? urlOrSku.trim();
+      const isUrl = /^https?:\/\//i.test(targetInput);
+      const effRed = overrides?.redPrice ?? Number(manualRedPrice || 0);
+      const effCurr = overrides?.curr ?? currency;
+      const effQty = overrides?.qty ?? Number(quantity || 1);
+      const effSku = overrides?.skuVal ?? (!isUrl ? targetInput || sku : sku);
       const res = await apiFetch('/api/shein/lookup', {
         method: 'POST',
         body: JSON.stringify({
-          url: isUrl ? urlOrSku.trim() : '',
-          sku: !isUrl ? urlOrSku.trim() : sku,
-          manualRedPrice: Number(manualRedPrice || 0),
-          sourceCurrency: currency,
-          quantity: Number(quantity || 1),
+          url: isUrl ? targetInput : '',
+          sku: effSku,
+          query: overrides?.queryVal ?? (overrides?.titleVal || title),
+          manualRedPrice: effRed,
+          sourceCurrency: effCurr,
+          quantity: effQty,
         }),
       });
       setResult(res);
-      if (res.info?.title) setTitle(res.info.title);
-      if (res.info?.sku) setSku(res.info.sku);
-      if (res.info?.imageUrl) setImageUrl(res.info.imageUrl);
+      if (res.info?.title && !overrides?.titleVal && !title) setTitle(res.info.title);
+      if (res.info?.sku && !sku) setSku(res.info.sku);
+      if (res.info?.imageUrl && !imageUrl) setImageUrl(res.info.imageUrl);
       if (res.info?.redPrice > 0 && !manualRedPrice) {
         setManualRedPrice(String(res.info.redPrice));
       }
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function handleLookup(e: React.FormEvent) {
+    e.preventDefault();
+    await runLookup();
+  }
+
+  async function handleAnalyzePhoto(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setAiImageLoading(true);
+    setAiInsight(null);
+    setSavedNotice('');
+    try {
+      const previewUrl = await new Promise<string>((resolve) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.readAsDataURL(file);
+      });
+      if (previewUrl) setImageUrl(previewUrl);
+
+      const fd = new FormData();
+      fd.append('image', file);
+      if (title.trim()) fd.append('text', title.trim());
+      const res = await apiFetch('/api/ai/analyze-image', { method: 'POST', body: fd });
+      setAiInsight(res);
+
+      if (res.productTitle) setTitle(res.productTitle);
+      if (res.sku) {
+        setSku(res.sku);
+        if (!urlOrSku.trim()) setUrlOrSku(res.sku);
+      }
+      if (res.size) setSize(res.size);
+      if (res.color) setColor(res.color);
+
+      if (res.visibleRedPrice > 0) {
+        const curr = res.currency === 'USD' ? 'USD' : 'SAR';
+        setCurrency(curr);
+        setManualRedPrice(String(res.visibleRedPrice));
+        await runLookup({
+          redPrice: res.visibleRedPrice,
+          skuVal: res.sku || '',
+          titleVal: res.productTitle || '',
+          queryVal: res.searchKeywordsEn || res.productTitle || '',
+          curr,
+          qty: Number(res.quantity || quantity || 1),
+        });
+      }
+    } finally {
+      setAiImageLoading(false);
     }
   }
 
@@ -76,7 +137,7 @@ export default function SheinPricerView({ onGlobalRefresh }: Props) {
     fd.append('supplier_name', 'SHEIN');
     fd.append('title', title || result.info?.title || `منتج شي إن ${sku}`);
     fd.append('sku', sku || result.info?.sku || '');
-    fd.append('product_url', /^https?:\/\//i.test(urlOrSku.trim()) ? urlOrSku.trim() : result.info?.url || '');
+    fd.append('product_url', /^https?:\/\//i.test(urlOrSku.trim()) ? urlOrSku.trim() : result.info?.url || aiInsight?.sheinSearchUrl || '');
     fd.append('image_url', imageUrl || result.info?.imageUrl || '');
     fd.append('size', size);
     fd.append('color', color);
@@ -110,13 +171,71 @@ export default function SheinPricerView({ onGlobalRefresh }: Props) {
       <div>
         <h1 className="text-xl font-extrabold text-slate-900">محرك تسعير شي إن — «السعر الأحمر»</h1>
         <p className="text-xs text-slate-500">
-          الصقي رابط المنتج أو كود SKU أو أدخلي السعر الأحمر مباشرة، ليحسب التطبيق السعر النهائي بالريال السعودي واليمني ويجهّز الرد للزبونة
+          الصقي رابط المنتج أو كود SKU أو ارفعي صورة/لقطة شاشة من شي إن لتحليلها تلقائياً وحساب السعر النهائي بالريال السعودي واليمني
         </p>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         {/* Form Card */}
         <div className="lg:col-span-7 bg-white rounded-2xl border border-slate-200 shadow-sm p-6">
+          {/* Smart Image / Screenshot Analyzer */}
+          <div className="mb-4 p-3.5 rounded-2xl bg-gradient-to-r from-indigo-50 via-purple-50 to-rose-50 border border-indigo-200/80 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="text-xs font-extrabold text-indigo-950 flex items-center gap-1.5">
+                  <Sparkles className="w-4 h-4 text-indigo-600" />
+                  تحليل صورة أو لقطة شاشة بالذكاء الاصطناعي
+                </div>
+                <div className="text-[11px] text-slate-600">
+                  يستخرج الاسم، الكود، السعر الأحمر إن ظهر، ويقترح رابط البحث في شي إن والكتالوج فوراً
+                </div>
+              </div>
+              <label className="inline-flex items-center gap-1.5 bg-indigo-600 hover:bg-indigo-700 text-white px-3.5 py-2 rounded-xl text-xs font-bold cursor-pointer shrink-0 shadow-sm">
+                {aiImageLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ImagePlus className="w-3.5 h-3.5" />}
+                {aiImageLoading ? 'جاري التحليل...' : 'رفع صورة منتج'}
+                <input type="file" accept="image/*" onChange={handleAnalyzePhoto} className="hidden" disabled={aiImageLoading} />
+              </label>
+            </div>
+
+            {aiInsight && (
+              <div className="p-2.5 rounded-xl bg-white/90 border border-indigo-100 text-xs space-y-1.5">
+                {aiInsight.productTitle && (
+                  <div className="font-bold text-slate-900">
+                    🛍️ المنتج المتوقع: {aiInsight.productTitle}
+                    {aiInsight.sku ? <span className="font-mono text-rose-600 mr-1.5">({aiInsight.sku})</span> : null}
+                  </div>
+                )}
+                {aiInsight.visualDescriptionAr && (
+                  <div className="text-[11px] text-slate-600">{aiInsight.visualDescriptionAr}</div>
+                )}
+                {aiInsight.matchedCatalog && (
+                  <div className="p-2 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-900 flex flex-wrap items-center justify-between gap-2">
+                    <span>
+                      ✅ مطابق في كتالوج التجار: <strong>{aiInsight.matchedCatalog.title}</strong> — البيع: {fmtSar(aiInsight.matchedCatalog.sell_sar)} ({fmtYer(aiInsight.matchedCatalog.sell_yer)})
+                    </span>
+                  </div>
+                )}
+                <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                  {aiInsight.sheinSearchUrl && (
+                    <a
+                      href={aiInsight.sheinSearchUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 px-2.5 py-1 rounded-lg font-bold text-[11px]"
+                    >
+                      بحث عن المنتج في شي إن <ExternalLink className="w-3 h-3" />
+                    </a>
+                  )}
+                  {aiInsight.needsGeminiKey && (
+                    <span className="text-[11px] text-amber-700 font-semibold">
+                      💡 فعّلي مفتاح Gemini في الإعدادات لقراءة الصور والسعر تلقائياً.
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+
           <form onSubmit={handleLookup} className="space-y-4">
             <div>
               <label className="block text-xs font-bold text-slate-700 mb-1">
@@ -200,7 +319,19 @@ export default function SheinPricerView({ onGlobalRefresh }: Props) {
           {result?.info?.error && (
             <div className="mt-4 p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs flex items-start gap-2">
               <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-              <div>{result.info.error}</div>
+              <div className="space-y-1.5">
+                <div>{result.info.error}</div>
+                {result.info.searchUrl && (
+                  <a
+                    href={result.info.searchUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 text-rose-700 font-bold underline"
+                  >
+                    فتح البحث في موقع شي إن الآن <ExternalLink className="w-3 h-3" />
+                  </a>
+                )}
+              </div>
             </div>
           )}
         </div>

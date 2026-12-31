@@ -24,19 +24,27 @@ function parsePriceNumber(val) {
   return Number.isFinite(n) ? n : 0;
 }
 
+export function buildSheinSearchUrl(query = '') {
+  const q = String(query || '').trim();
+  if (!q) return '';
+  return `https://ar.shein.com/pdsearch/${encodeURIComponent(q)}/`;
+}
+
 /**
  * Fetches SHEIN product metadata (title, image, SKU, original price, and Red Price / salePrice).
  * Respects anti-bot/CAPTCHA responses cleanly without attempting to bypass challenges.
  */
-export async function lookupSheinProduct({ url = '', sku = '' }) {
+export async function lookupSheinProduct({ url = '', sku = '', query = '' }) {
   let targetUrl = url?.trim() || '';
   let detectedSku = sku?.trim() || '';
+  const searchQuery = String(query || '').trim();
+  const sheinSearchUrl = targetUrl || buildSheinSearchUrl(detectedSku || searchQuery);
 
-  if (!targetUrl && detectedSku) {
-    targetUrl = `https://ar.shein.com/pdsearch/${encodeURIComponent(detectedSku)}/`;
+  if (!targetUrl && (detectedSku || searchQuery)) {
+    targetUrl = buildSheinSearchUrl(detectedSku || searchQuery);
   }
   if (!targetUrl) {
-    return { ok: false, error: 'يرجى إدخال رابط شي إن أو كود SKU.' };
+    return { ok: false, searchUrl: '', error: 'يرجى إدخال رابط شي إن أو كود SKU أو كلمات البحث.' };
   }
 
   const controller = new AbortController();
@@ -67,10 +75,11 @@ export async function lookupSheinProduct({ url = '', sku = '' }) {
         ok: false,
         challengeDetected: true,
         url: finalUrl,
+        searchUrl: sheinSearchUrl,
         sku: detectedSku || parsed.sku,
         goodsId: parsed.goodsId,
         error:
-          'تعذر جلب السعر تلقائياً من موقع شي إن حالياً. يرجى إدخال السعر الأحمر يدوياً لحساب السعر النهائي فوراً.',
+          'تعذر جلب السعر تلقائياً من موقع شي إن حالياً. يمكنك فتح الرابط أو إدخال السعر الأحمر يدوياً لحساب التكلفة فوراً.',
       };
     }
 
@@ -129,6 +138,18 @@ export async function lookupSheinProduct({ url = '', sku = '' }) {
     if (skuJsonMatch && !detectedSku) detectedSku = skuJsonMatch[1];
     if (nameJsonMatch && (!title || title.length < 6)) title = nameJsonMatch[1];
 
+    // 3. Fallback search result card extraction if pdsearch page returned cards
+    if (redPrice <= 0) {
+      const firstCard = $('[data-cat-id], .S-product-item, .product-card').first();
+      if (firstCard.length) {
+        const cardTitle = firstCard.find('a[title], .product-card__goods-title').first().attr('title') || firstCard.find('.S-product-item__link').text().trim();
+        const cardPriceTxt = firstCard.find('.normal-price-ctn__sale-price, .product-card__prices-info').first().text();
+        const parsedCardPrice = parsePriceNumber(cardPriceTxt);
+        if (parsedCardPrice > 0) redPrice = parsedCardPrice;
+        if (cardTitle && (!title || /shein|شي إن/i.test(title))) title = cardTitle;
+      }
+    }
+
     // Normalize currency hint from URL domain
     if (/us\.shein\.com/i.test(finalUrl) && currency !== 'SAR') currency = 'USD';
     if (/ar\.shein\.com|sa\.shein\.com/i.test(finalUrl)) currency = 'SAR';
@@ -142,9 +163,10 @@ export async function lookupSheinProduct({ url = '', sku = '' }) {
     return {
       ok: true,
       url: finalUrl,
+      searchUrl: sheinSearchUrl,
       sku: detectedSku,
       goodsId: urlInfo.goodsId,
-      title: title || (detectedSku ? `منتج شي إن (${detectedSku})` : 'منتج شي إن'),
+      title: title || searchQuery || (detectedSku ? `منتج شي إن (${detectedSku})` : 'منتج شي إن'),
       imageUrl,
       redPrice,
       originalPrice: originalPrice || redPrice,
@@ -156,9 +178,10 @@ export async function lookupSheinProduct({ url = '', sku = '' }) {
     return {
       ok: false,
       url: targetUrl,
+      searchUrl: sheinSearchUrl,
       sku: detectedSku || parsed.sku,
       goodsId: parsed.goodsId,
-      error: `تعذر جلب صفحة شي إن تلقائياً (${err.name === 'AbortError' ? 'انتهت المهلة' : err.message}). يمكنك إدخال السعر الأحمر يدوياً لحساب التكلفة فوراً.`,
+      error: `تعذر جلب صفحة شي إن تلقائياً (${err.name === 'AbortError' ? 'انتهت المهلة' : err.message}). يمكنك فتح رابط البحث أو إدخال السعر الأحمر يدوياً لحساب التكلفة فوراً.`,
     };
   } finally {
     clearTimeout(timeout);

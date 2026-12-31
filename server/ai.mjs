@@ -3,7 +3,7 @@ import path from 'node:path';
 import { GoogleGenAI } from '@google/genai';
 import { db, getSettings, getCustomerSummary, getActiveBatch, getKnownSupplierPhones, reclassifyContact, UPLOADS_DIR } from './db.mjs';
 import { calculateSheinPricing, buildQuoteReplyAr, buildInvoiceTextAr, formatDualPrice } from './pricing.mjs';
-import { extractSheinLinksAndSku, lookupSheinProduct } from './shein.mjs';
+import { extractSheinLinksAndSku, lookupSheinProduct, buildSheinSearchUrl } from './shein.mjs';
 import { classifyContactFromContent } from './classifier.mjs';
 
 const CONFIRM_REGEX = /(اعتمد|أعتمد|اضيف|أضيف|ضيفي|سجلي|احجزي|خذيه|اطلبي|أطلبي|ابغى هذا|أبغى هذا|اريده|أريده|موافقة|تمام ضيفي|تم اعتمد)/i;
@@ -32,36 +32,70 @@ function extractAttributesLocal(text = '') {
   };
 }
 
-function matchCatalogLocal(text = '') {
-  const items = db.prepare('SELECT * FROM catalog_items WHERE in_stock = 1').all();
-  const normalized = text.toLowerCase();
-  let best = null;
-  let bestScore = 0;
+function normalizeArabicText(s = '') {
+  return String(s || '')
+    .toLowerCase()
+    .replace(/[\u064B-\u065F\u0670]/g, '')
+    .replace(/[أإآ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .trim();
+}
+
+export function matchCatalogWithCandidates(text = '', catalogOverride = null) {
+  const items = catalogOverride || db.prepare('SELECT * FROM catalog_items WHERE in_stock = 1').all();
+  const normalized = normalizeArabicText(text);
+  if (!normalized || items.length === 0) return { bestMatch: null, candidates: [] };
+
+  const queryTokens = normalized.split(/[\s,،.\-\/_|()]+/).filter((w) => w.length >= 2);
+  const scored = [];
 
   for (const item of items) {
     let score = 0;
-    if (item.sku && normalized.includes(item.sku.toLowerCase())) score += 10;
-    const words = `${item.title} ${item.keywords} ${item.category}`
-      .toLowerCase()
-      .split(/[\s,،.\-\/]+/)
-      .filter((w) => w.length >= 3);
+    const normSku = normalizeArabicText(item.sku || '');
+    if (normSku && normalized.includes(normSku)) score += 12;
+
+    const itemText = normalizeArabicText(`${item.title} ${item.keywords} ${item.category} ${item.supplier_name}`);
+    const words = Array.from(new Set(itemText.split(/[\s,،.\-\/_|()]+/).filter((w) => w.length >= 2)));
     for (const w of words) {
-      if (normalized.includes(w)) score += 2;
+      if (normalized.includes(w)) score += w.length >= 4 ? 3 : 2;
     }
-    if (score > bestScore) {
-      bestScore = score;
-      best = item;
+    for (const qt of queryTokens) {
+      if (qt.length >= 3 && itemText.includes(qt) && !words.includes(qt)) score += 1;
     }
+    if (score > 0) scored.push({ item, score });
   }
-  return bestScore >= 2 ? best : null;
+
+  scored.sort((a, b) => b.score - a.score);
+  return {
+    bestMatch: scored.length > 0 && scored[0].score >= 3 ? scored[0].item : null,
+    candidates: scored.slice(0, 3).map((s) => s.item),
+  };
 }
 
-async function analyzeWithGemini({ apiKey, model, customer, text, imageLocalPath, catalogItems, recentMessages }) {
+function matchCatalogLocal(text = '') {
+  return matchCatalogWithCandidates(text).bestMatch;
+}
+
+export async function analyzeWithGemini({
+  apiKey,
+  model,
+  customer,
+  text,
+  imageLocalPath,
+  imageBase64,
+  imageMime,
+  catalogItems,
+  recentMessages = [],
+}) {
   const ai = new GoogleGenAI({ apiKey });
 
   const catalogSummary = catalogItems
-    .slice(0, 40)
-    .map((c) => `[ID:${c.id}] ${c.title} | كود:${c.sku} | مورد:${c.supplier_name} | بيع:${c.sell_sar}ر.س / ${c.sell_yer}ر.ي`)
+    .slice(0, 45)
+    .map(
+      (c) =>
+        `[ID:${c.id}] ${c.title} | قسم:${c.category} | كلمات:${c.keywords} | كود:${c.sku} | مورد:${c.supplier_name} | بيع:${c.sell_sar}ر.س / ${c.sell_yer}ر.ي`
+    )
     .join('\n');
 
   const historyText = recentMessages
@@ -69,14 +103,17 @@ async function analyzeWithGemini({ apiKey, model, customer, text, imageLocalPath
     .map((m) => `${m.direction === 'in' ? 'الزبونة' : 'المتجر'}: ${m.body || '[صورة]'}`)
     .join('\n');
 
-  const systemInstruction = `أنتِ مساعدة ذكية لتطبيق «متجري الذكي» للتسوق عبر واتساب في اليمن/السعودية.
+  const systemInstruction = `أنتِ مساعدة ذكية لتطبيق «متجري الذكي» للتسوق عبر واتساب في اليمن/السعودية (ملابس شي إن SHEIN وأدوات منزلية وتجميل).
 مهمتك تحليل رسائل وصور جهات الاتصال بدقة وإرجاع JSON منظم فقط:
 - صنّفي المرسل في contact_type:
   * "customer": زبونة تستفسر عن منتج أو تطلب من شي إن أو الكتالوج أو تسأل عن حسابها/سلتها.
   * "supplier": تاجر أو مورد أدوات منزلية/تجميل يعرض بضاعة جملة أو قوائم أسعار أو يتحدث عن توريد/فواتير موردين.
   * "other": محادثة عائلية/شخصية، رمز تحقق/بنك، أو مندوب/شركة شحن لا علاقة له بالشراء.
-- إذا أرسلت الزبونة صورة من موقع SHEIN (شي إن): استخرجي اسم المنتج، كود SKU إن ظهر، السعر الأحمر بعد الخصم (visible_red_price) والسعر الأصلي (visible_original_price) والعملة (SAR أو USD)، المقاس، واللون.
-- إذا كانت الصورة أو الرسالة تطابق منتجاً من كتالوج التجار المحليين أدناه، حددي matched_catalog_id.
+- إذا أرسلت الزبونة صورة من موقع SHEIN أو صورة منتج عادية:
+  * استخرجي اسم المنتج الدقيق في product_title، وكود SKU إن ظهر في sku.
+  * استخرجي السعر الأحمر بعد الخصم إن ظهر في الصورة (visible_red_price) والسعر الأصلي (visible_original_price) والعملة (SAR أو USD أو YER).
+  * حتى لو لم يظهر سعر أو كود في الصورة، استخرجي search_keywords_en (3-6 كلمات إنجليزية دقيقة للبحث في شي إن مثل "women floral summer maxi dress" أو "nonstick pancake pan") و search_keywords_ar بالعربية و visual_description_ar لوصف المنتج (اللون/النوع/المقاس).
+- إذا كانت الصورة أو الرسالة تطابق منتجاً من كتالوج التجار المحليين أدناه، حددي matched_catalog_id واجعلي source_type = "supplier".
 - إذا أكدت الزبونة الطلب (مثل: اعتمدي، أضيفيه، خذيه، سجلي لي مقاس M)، اجعلي intent = "confirm_order".
 - إذا سألت عن حسابها أو الفاتورة أو المتبقي، اجعلي intent = "check_balance".
 - إذا سألت عن حالة طلبيتها أو وصولها، اجعلي intent = "order_status".
@@ -85,17 +122,24 @@ async function analyzeWithGemini({ apiKey, model, customer, text, imageLocalPath
 كتالوج التجار المحليين الحالي:
 ${catalogSummary || '(لا توجد منتجات محلية بعد)'}
 
-آخر رسائل المحادثة مع (${customer.name}):
+آخر رسائل المحادثة مع (${customer?.name || 'الزبونة'}):
 ${historyText || '(بداية المحادثة)'}`;
 
   const inputParts = [
     {
       type: 'text',
-      text: `رسالة المرسل الحالية: ${text || '(أرسل صورة بدون نص)'}`,
+      text: `رسالة المرسل الحالية: ${text || '(أرسلت صورة بدون نص)'}`,
     },
   ];
 
-  if (imageLocalPath && fs.existsSync(imageLocalPath)) {
+  if (imageBase64) {
+    const cleanB64 = String(imageBase64).replace(/^data:[^;]+;base64,/, '');
+    inputParts.push({
+      type: 'image',
+      data: cleanB64,
+      mime_type: imageMime || 'image/jpeg',
+    });
+  } else if (imageLocalPath && fs.existsSync(imageLocalPath)) {
     const ext = path.extname(imageLocalPath).toLowerCase();
     const mimeType =
       ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
@@ -125,6 +169,9 @@ ${historyText || '(بداية المحادثة)'}`;
       color: { type: 'string' },
       quantity: { type: 'integer' },
       matched_catalog_id: { type: 'integer' },
+      search_keywords_en: { type: 'string' },
+      search_keywords_ar: { type: 'string' },
+      visual_description_ar: { type: 'string' },
       reply_ar: { type: 'string' },
     },
     required: ['intent', 'source_type', 'reply_ar'],
@@ -388,10 +435,23 @@ export async function processCustomerMessage({ customer, body = '', mediaUrl = '
   }
 
   // Case D: Price Inquiry (SHEIN link/SKU, Catalog match, or Product photo)
+  const combinedMatchQuery = [
+    text,
+    geminiResult?.product_title,
+    geminiResult?.search_keywords_ar,
+    geminiResult?.search_keywords_en,
+    geminiResult?.sku,
+  ]
+    .filter(Boolean)
+    .join(' ');
+  const { bestMatch: localCatMatch, candidates: catalogCandidates } = matchCatalogWithCandidates(
+    combinedMatchQuery,
+    catalogItems
+  );
   const matchedCatalog =
     (geminiResult?.matched_catalog_id
       ? db.prepare('SELECT * FROM catalog_items WHERE id = ?').get(geminiResult.matched_catalog_id)
-      : null) || matchCatalogLocal(text);
+      : null) || localCatMatch;
 
   if (matchedCatalog) {
     const rate = Number(settings.sar_to_yer_rate || 530);
@@ -433,25 +493,40 @@ export async function processCustomerMessage({ customer, body = '', mediaUrl = '
     });
     return {
       usedGemini,
-      analysis: { intent: 'price_inquiry', source_type: 'supplier', matched_catalog_id: matchedCatalog.id, quoted_item_id: qRes.lastInsertRowid, pricing },
+      analysis: {
+        intent: 'price_inquiry',
+        source_type: 'supplier',
+        matched_catalog_id: matchedCatalog.id,
+        product_title: geminiResult?.product_title || matchedCatalog.title,
+        quoted_item_id: qRes.lastInsertRowid,
+        pricing,
+      },
       replyText,
       createdItem: db.prepare('SELECT * FROM order_items WHERE id = ?').get(qRes.lastInsertRowid),
     };
   }
 
-  // SHEIN Link / SKU or Gemini-detected SHEIN screenshot
+  // SHEIN Link / SKU / Gemini-detected product screenshot or general product photo
   const sku = geminiResult?.sku || sheinExtracted.sku;
   const productUrl = sheinExtracted.primaryUrl || '';
-  if (productUrl || sku || geminiResult?.source_type === 'shein') {
+  const searchQuery =
+    sku ||
+    geminiResult?.search_keywords_en ||
+    geminiResult?.product_title ||
+    geminiResult?.search_keywords_ar ||
+    '';
+  const sheinSearchUrl = productUrl || buildSheinSearchUrl(searchQuery);
+
+  if (productUrl || sku || geminiResult?.source_type === 'shein' || mediaType === 'image') {
     let redPrice = Number(geminiResult?.visible_red_price || 0);
     let originalPrice = Number(geminiResult?.visible_original_price || 0);
     let currency = geminiResult?.visible_currency && geminiResult.visible_currency !== 'UNKNOWN' ? geminiResult.visible_currency : 'SAR';
-    let title = geminiResult?.product_title || '';
+    let title = geminiResult?.product_title || geminiResult?.search_keywords_ar || '';
     let imageUrl = mediaUrl || '';
     let sheinLookup = null;
 
     if ((productUrl || sku) && redPrice <= 0) {
-      sheinLookup = await lookupSheinProduct({ url: productUrl, sku });
+      sheinLookup = await lookupSheinProduct({ url: productUrl, sku, query: searchQuery });
       if (sheinLookup.ok) {
         if (sheinLookup.redPrice > 0) redPrice = sheinLookup.redPrice;
         if (sheinLookup.originalPrice > 0) originalPrice = sheinLookup.originalPrice;
@@ -461,11 +536,16 @@ export async function processCustomerMessage({ customer, body = '', mediaUrl = '
       }
     }
 
+    const effectiveSourceType = geminiResult?.source_type === 'supplier' ? 'supplier' : 'shein';
+    const displayTitle =
+      title ||
+      (sku ? `قطعة شي إن (${sku})` : text ? text.slice(0, 60) : 'منتج من صورة الزبونة');
+
     if (redPrice > 0) {
       const pricing = calculateSheinPricing({
         redPrice,
         originalPrice,
-        sourceCurrency: currency,
+        sourceCurrency: currency === 'YER' ? 'SAR' : currency,
         quantity,
         settingsOverride: settings,
       });
@@ -479,14 +559,14 @@ export async function processCustomerMessage({ customer, body = '', mediaUrl = '
           ) VALUES (?, 'shein', 'SHEIN', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'quoted')
         `)
         .run(
-          customer.id, title || `منتج شي إن ${sku || ''}`.trim(), sku, productUrl, imageUrl,
+          customer.id, displayTitle, sku, productUrl || sheinSearchUrl, imageUrl,
           size, color, quantity, pricing.original_price_sar, pricing.red_price_sar,
           pricing.commission_sar, pricing.shipping_sar, pricing.unit_cost_sar,
           pricing.unit_sell_sar, pricing.unit_sell_yer, pricing.total_sell_sar, pricing.total_sell_yer
         );
 
       const replyText = buildQuoteReplyAr({
-        title: title || `منتج شي إن ${sku || ''}`.trim(),
+        title: displayTitle,
         sku,
         size,
         color,
@@ -495,61 +575,70 @@ export async function processCustomerMessage({ customer, body = '', mediaUrl = '
       });
       return {
         usedGemini,
-        analysis: { intent: 'price_inquiry', source_type: 'shein', sku, productUrl, pricing, quoted_item_id: qRes.lastInsertRowid, sheinLookup },
+        analysis: {
+          intent: 'price_inquiry',
+          source_type: effectiveSourceType,
+          product_title: displayTitle,
+          sku,
+          productUrl: productUrl || sheinSearchUrl,
+          sheinSearchUrl,
+          search_keywords_en: geminiResult?.search_keywords_en || '',
+          search_keywords_ar: geminiResult?.search_keywords_ar || '',
+          visual_description_ar: geminiResult?.visual_description_ar || '',
+          pricing,
+          quoted_item_id: qRes.lastInsertRowid,
+          sheinLookup,
+        },
         replyText,
         createdItem: db.prepare('SELECT * FROM order_items WHERE id = ?').get(qRes.lastInsertRowid),
       };
     }
 
-    // Found SHEIN link/SKU/image but red price not yet retrieved → queue for 1-click pricing by wife!
+    // Found SHEIN link/SKU/image or product photo without price → queue for 1-click pricing / catalog pick!
     const qRes = db
       .prepare(`
         INSERT INTO order_items (
           customer_id, source_type, supplier_name, title, sku, product_url, image_url,
           size, color, quantity, status, notes
-        ) VALUES (?, 'shein', 'SHEIN', ?, ?, ?, ?, ?, ?, ?, 'quoted', 'بانتظار إدخال السعر الأحمر')
+        ) VALUES (?, 'shein', 'SHEIN', ?, ?, ?, ?, ?, ?, ?, 'quoted', ?)
       `)
-      .run(customer.id, title || `قطعة شي إن ${sku || ''}`.trim(), sku, productUrl, imageUrl, size, color, quantity);
+      .run(
+        customer.id,
+        displayTitle,
+        sku,
+        productUrl || sheinSearchUrl,
+        imageUrl,
+        size,
+        color,
+        quantity,
+        mediaType === 'image' && !usedGemini
+          ? 'صورة من الزبونة - بانتظار التسعير'
+          : 'بانتظار إدخال السعر الأحمر'
+      );
 
     const replyText =
       geminiResult?.reply_ar ||
-      `وصلني طلبك يا غالية 🌸 جاري التحقق من السعر الأحمر النهائي للمنتج${sku ? ` (${sku})` : ''} وسأرد عليكِ بالسعر بالريال السعودي واليمني خلال لحظات ✨`;
+      (sku || productUrl
+        ? `وصلني طلبك يا غالية 🌸 جاري التحقق من السعر الأحمر النهائي للمنتج${sku ? ` (${sku})` : ''} وسأرد عليكِ بالسعر بالريال السعودي واليمني خلال لحظات ✨`
+        : `وصلتني الصورة يا غالية 🌸 جاري تسعير المنتج${title ? ` (${title})` : ''} وسأرد عليكِ بالتكلفة بالريال السعودي واليمني فوراً ✨`);
+
     return {
       usedGemini,
       analysis: {
         intent: 'price_inquiry',
-        source_type: 'shein',
+        source_type: effectiveSourceType,
         needs_red_price: true,
+        needs_gemini_key: mediaType === 'image' && !usedGemini,
+        product_title: displayTitle,
         sku,
-        productUrl,
+        productUrl: productUrl || sheinSearchUrl,
+        sheinSearchUrl,
+        search_keywords_en: geminiResult?.search_keywords_en || '',
+        search_keywords_ar: geminiResult?.search_keywords_ar || '',
+        visual_description_ar: geminiResult?.visual_description_ar || '',
+        catalogCandidates: catalogCandidates.map((c) => ({ id: c.id, title: c.title, sell_sar: c.sell_sar, sell_yer: c.sell_yer, supplier_name: c.supplier_name })),
         quoted_item_id: qRes.lastInsertRowid,
         sheinLookup,
-      },
-      replyText,
-      createdItem: db.prepare('SELECT * FROM order_items WHERE id = ?').get(qRes.lastInsertRowid),
-    };
-  }
-
-  // Image uploaded without Gemini key yet → save as quoted item awaiting quick pricing!
-  if (mediaType === 'image') {
-    const qRes = db
-      .prepare(`
-        INSERT INTO order_items (
-          customer_id, source_type, supplier_name, title, image_url, size, color, quantity, status, notes
-        ) VALUES (?, 'shein', 'SHEIN', ?, ?, ?, ?, ?, 'quoted', 'صورة من الزبونة - بانتظار التسعير')
-      `)
-      .run(customer.id, text || 'منتج من صورة الزبونة', mediaUrl, size, color, quantity);
-
-    const replyText =
-      geminiResult?.reply_ar ||
-      `وصلتني الصورة يا غالية 🌸 إذا كانت القطعة من شي إن يفضل إرسال رابطها أو كودها لسرعة التسعير بالسعر الأحمر، وسأرد عليكِ بالتكلفة فوراً ✨`;
-    return {
-      usedGemini,
-      analysis: {
-        intent: 'price_inquiry',
-        needs_red_price: true,
-        needs_gemini_key: !usedGemini,
-        quoted_item_id: qRes.lastInsertRowid,
       },
       replyText,
       createdItem: db.prepare('SELECT * FROM order_items WHERE id = ?').get(qRes.lastInsertRowid),
@@ -563,5 +652,137 @@ export async function processCustomerMessage({ customer, body = '', mediaUrl = '
     analysis: { intent, ...geminiResult },
     replyText,
     createdItem: null,
+  };
+}
+
+export async function analyzeAndMatchProductImage({
+  messageId = null,
+  text = '',
+  imageLocalPath = '',
+  imageBase64 = '',
+  imageMime = '',
+}) {
+  const settings = getSettings();
+  const catalogItems = db.prepare('SELECT * FROM catalog_items WHERE in_stock = 1').all();
+  let msg = null;
+  let customer = null;
+  let effectivePath = imageLocalPath;
+  let effectiveText = String(text || '').trim();
+
+  if (messageId) {
+    msg = db.prepare('SELECT * FROM messages WHERE id = ?').get(Number(messageId));
+    if (!msg) throw new Error('الرسالة غير موجودة');
+    customer = db.prepare('SELECT * FROM customers WHERE id = ?').get(msg.customer_id);
+    if (!effectivePath && msg.media_url && msg.media_url.startsWith('/uploads/')) {
+      effectivePath = path.join(UPLOADS_DIR, path.basename(msg.media_url.split('?')[0]));
+    }
+    if (!effectiveText) effectiveText = msg.body || '';
+  }
+
+  const sheinExtracted = extractSheinLinksAndSku(effectiveText);
+  const localAttrs = extractAttributesLocal(effectiveText);
+  const effectiveGeminiKey = (process.env.GEMINI_API_KEY || settings.gemini_api_key || '').trim();
+  let geminiResult = null;
+  let usedGemini = false;
+
+  if (effectiveGeminiKey.length > 10) {
+    try {
+      geminiResult = await analyzeWithGemini({
+        apiKey: effectiveGeminiKey,
+        model: settings.gemini_model || 'gemini-helium',
+        customer,
+        text: effectiveText,
+        imageLocalPath: effectivePath,
+        imageBase64,
+        imageMime,
+        catalogItems,
+      });
+      usedGemini = true;
+    } catch (err) {
+      console.error('[AI Analyze Image] Gemini failed:', err.message);
+    }
+  }
+
+  const sku = geminiResult?.sku || sheinExtracted.sku || '';
+  const title = geminiResult?.product_title || geminiResult?.search_keywords_ar || '';
+  const searchQuery =
+    sku ||
+    geminiResult?.search_keywords_en ||
+    title ||
+    effectiveText.replace(/\[.*?\]/g, '').trim();
+  const sheinSearchUrl = sheinExtracted.primaryUrl || buildSheinSearchUrl(searchQuery);
+
+  const combinedQuery = [
+    effectiveText,
+    title,
+    geminiResult?.search_keywords_ar,
+    geminiResult?.search_keywords_en,
+    sku,
+  ]
+    .filter(Boolean)
+    .join(' ');
+  const { bestMatch, candidates } = matchCatalogWithCandidates(combinedQuery, catalogItems);
+  const matchedCatalog =
+    (geminiResult?.matched_catalog_id
+      ? catalogItems.find((c) => c.id === Number(geminiResult.matched_catalog_id))
+      : null) || bestMatch;
+
+  let redPrice = Number(geminiResult?.visible_red_price || 0);
+  let originalPrice = Number(geminiResult?.visible_original_price || 0);
+  let currency =
+    geminiResult?.visible_currency && geminiResult.visible_currency !== 'UNKNOWN'
+      ? geminiResult.visible_currency
+      : 'SAR';
+
+  if (redPrice <= 0 && (sheinExtracted.primaryUrl || sku)) {
+    const lk = await lookupSheinProduct({ url: sheinExtracted.primaryUrl, sku, query: searchQuery });
+    if (lk?.ok && lk.redPrice > 0) {
+      redPrice = lk.redPrice;
+      if (lk.originalPrice > 0) originalPrice = lk.originalPrice;
+      if (lk.currency) currency = lk.currency;
+    }
+  }
+
+  const pricing =
+    redPrice > 0
+      ? calculateSheinPricing({
+          redPrice,
+          originalPrice,
+          sourceCurrency: currency === 'YER' ? 'SAR' : currency,
+          quantity: Number(geminiResult?.quantity || localAttrs.quantity || 1),
+          settingsOverride: settings,
+        })
+      : null;
+
+  return {
+    ok: true,
+    usedGemini,
+    needsGeminiKey: !usedGemini,
+    productTitle: title,
+    sku,
+    size: geminiResult?.size || localAttrs.size || '',
+    color: geminiResult?.color || localAttrs.color || '',
+    quantity: Number(geminiResult?.quantity || localAttrs.quantity || 1),
+    visibleRedPrice: redPrice,
+    visibleOriginalPrice: originalPrice,
+    currency,
+    searchKeywordsEn: geminiResult?.search_keywords_en || '',
+    searchKeywordsAr: geminiResult?.search_keywords_ar || '',
+    visualDescriptionAr: geminiResult?.visual_description_ar || '',
+    sheinSearchUrl,
+    matchedCatalog,
+    catalogCandidates: candidates,
+    pricing,
+    suggestedReply:
+      pricing
+        ? buildQuoteReplyAr({
+            title: title || `منتج شي إن ${sku}`.trim(),
+            sku,
+            size: geminiResult?.size || localAttrs.size || '',
+            color: geminiResult?.color || localAttrs.color || '',
+            pricing,
+            sourceType: 'shein',
+          })
+        : geminiResult?.reply_ar || '',
   };
 }

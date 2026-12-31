@@ -229,7 +229,60 @@ async function run() {
   const countAfterMerge = (await api('/api/archive/stats')).data.totalMessages;
   assert.equal(countAfterMerge, countBeforeMerge, 'merge restore must deduplicate existing messages');
 
-  // 11. Clean up test data so store stays spotless
+  // 11. Phase D: Image Analysis, Arabic Catalog Normalization, SHEIN Search URL & 1-Click Catalog Pricing
+  const catAdd = await api('/api/catalog', {
+    method: 'POST',
+    body: JSON.stringify({
+      title: 'قطاعة خضار كهربائية ذكية',
+      category: 'أدوات منزلية',
+      supplier_name: 'مؤسسة الهدايا التجارية',
+      cost_sar: 25,
+      sell_sar: 40,
+      keywords: 'قطاعة مفرمة مطبخ خضار',
+    }),
+  });
+  assert.equal(catAdd.status, 200, 'catalog add for Phase D should succeed');
+
+  const analyzeRes = await api('/api/ai/analyze-image', {
+    method: 'POST',
+    body: JSON.stringify({ text: 'قطاعة خضار كهربائية ذكيه' }),
+  });
+  assert.equal(analyzeRes.status, 200, '/api/ai/analyze-image should succeed');
+  assert.equal(analyzeRes.data.ok, true);
+  assert.equal(analyzeRes.data.matchedCatalog?.id, catAdd.data.id, 'normalized Arabic text must match catalog');
+  assert.ok(analyzeRes.data.sheinSearchUrl.includes('ar.shein.com/pdsearch/'), 'sheinSearchUrl should be populated');
+
+  const queryLookup = await api('/api/shein/lookup', {
+    method: 'POST',
+    body: JSON.stringify({ query: 'floral midi dress', manualRedPrice: 45, sourceCurrency: 'SAR', quantity: 1 }),
+  });
+  assert.equal(queryLookup.status, 200, 'lookup with query & manualRedPrice should succeed');
+  assert.ok(queryLookup.data.info.searchUrl.includes('floral%20midi%20dress'), 'lookup should return encoded searchUrl');
+  assert.ok(queryLookup.data.pricing.unit_sell_sar > 45, 'lookup should compute SAR price with commission & shipping');
+
+  const quotedRes = await api('/api/order-items', {
+    method: 'POST',
+    body: JSON.stringify({
+      customer_id: firstCustomerId,
+      title: 'صورة منتج قيد التسعير',
+      source_type: 'shein',
+      status: 'quoted',
+      red_price_sar: 0,
+    }),
+  });
+  assert.equal(quotedRes.status, 200);
+
+  const patchCat = await api(`/api/order-items/${quotedRes.data.item.id}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ catalog_item_id: catAdd.data.id, status: 'confirmed' }),
+  });
+  assert.equal(patchCat.status, 200, 'PATCH order-item with catalog_item_id should succeed');
+  assert.equal(patchCat.data.source_type, 'supplier');
+  assert.equal(patchCat.data.unit_sell_sar, 40);
+  assert.equal(patchCat.data.status, 'confirmed');
+  assert.ok(patchCat.data.batch_id > 0, 'confirming catalog item should assign supplier batch');
+
+  // 12. Clean up test data so store stays spotless
   await api(`/api/order-items/${itemId}`, { method: 'DELETE' });
   await api('/api/store/reset', { method: 'POST' });
 

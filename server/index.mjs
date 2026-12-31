@@ -23,7 +23,8 @@ import {
   restoreFullBackup,
 } from './db.mjs';
 import { calculateSheinPricing, buildQuoteReplyAr, buildInvoiceTextAr, formatDualPrice } from './pricing.mjs';
-import { lookupSheinProduct } from './shein.mjs';
+import { lookupSheinProduct, buildSheinSearchUrl } from './shein.mjs';
+import { analyzeAndMatchProductImage } from './ai.mjs';
 import { whatsappManager } from './whatsapp.mjs';
 import { parseWhatsAppExportText } from './chatParser.mjs';
 import { classifyContactFromContent } from './classifier.mjs';
@@ -561,13 +562,44 @@ app.post('/api/customers/:id/send-invoice', async (req, res) => {
 });
 
 // ===================== ORDER ITEMS & SHEIN PRICING =====================
+app.post('/api/ai/analyze-image', memUpload.single('image'), async (req, res) => {
+  try {
+    const messageId = req.body?.messageId ? Number(req.body.messageId) : null;
+    const text = String(req.body?.text || '').trim();
+    const imageBase64 = req.file ? req.file.buffer.toString('base64') : String(req.body?.imageBase64 || '');
+    const imageMime = req.file?.mimetype || String(req.body?.imageMime || 'image/jpeg');
+
+    const result = await analyzeAndMatchProductImage({
+      messageId,
+      text,
+      imageBase64,
+      imageMime,
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.post('/api/shein/lookup', async (req, res) => {
   try {
-    const { url = '', sku = '', manualRedPrice = 0, sourceCurrency = 'SAR', quantity = 1 } = req.body;
-    let info = { ok: true, url, sku, title: '', imageUrl: '', redPrice: Number(manualRedPrice || 0), originalPrice: 0, currency: sourceCurrency };
+    const { url = '', sku = '', query = '', manualRedPrice = 0, sourceCurrency = 'SAR', quantity = 1 } = req.body;
+    const fallbackSearch = url || buildSheinSearchUrl(sku || query);
+    let info = {
+      ok: true,
+      url: url || '',
+      searchUrl: fallbackSearch,
+      sku,
+      title: query || '',
+      imageUrl: '',
+      redPrice: Number(manualRedPrice || 0),
+      originalPrice: 0,
+      currency: sourceCurrency,
+    };
 
-    if ((url || sku) && Number(manualRedPrice || 0) <= 0) {
-      info = await lookupSheinProduct({ url, sku });
+    if ((url || sku || query) && Number(manualRedPrice || 0) <= 0) {
+      info = await lookupSheinProduct({ url, sku, query });
+      if (!info.searchUrl) info.searchUrl = fallbackSearch;
     }
 
     const effectiveRed = Number(manualRedPrice || info.redPrice || 0);
@@ -721,17 +753,23 @@ app.patch('/api/order-items/:id', (req, res) => {
 
   const settings = getSettings();
   const rate = Number(settings.sar_to_yer_rate || 530);
+  const catalogMatch = req.body.catalog_item_id
+    ? db.prepare('SELECT * FROM catalog_items WHERE id = ?').get(Number(req.body.catalog_item_id))
+    : null;
+
   const status = req.body.status ?? existing.status;
   const size = req.body.size ?? existing.size;
   const color = req.body.color ?? existing.color;
   const quantity = req.body.quantity !== undefined ? Math.max(1, Number(req.body.quantity)) : existing.quantity;
-  const sku = req.body.sku ?? existing.sku;
-  const title = req.body.title ?? existing.title;
+  let sourceType = catalogMatch ? 'supplier' : existing.source_type;
+  let supplierName = catalogMatch ? catalogMatch.supplier_name : existing.supplier_name;
+  let sku = req.body.sku ?? (catalogMatch?.sku || existing.sku);
+  let title = req.body.title ?? (catalogMatch?.title || existing.title);
   const notes = req.body.notes ?? existing.notes;
   let batchId = req.body.batch_id !== undefined ? req.body.batch_id : existing.batch_id;
 
   if (existing.status === 'quoted' && status === 'confirmed' && !batchId) {
-    batchId = getActiveBatch(existing.source_type, existing.supplier_name).id;
+    batchId = getActiveBatch(sourceType, supplierName).id;
   }
 
   let redPriceSar = existing.red_price_sar;
@@ -741,7 +779,16 @@ app.patch('/api/order-items/:id', (req, res) => {
   let unitSellSar = existing.unit_sell_sar;
   let unitSellYer = existing.unit_sell_yer;
 
-  if (req.body.red_price_sar !== undefined && existing.source_type === 'shein') {
+  if (catalogMatch) {
+    const cSellSar = Number(catalogMatch.sell_sar || 0);
+    const cCostSar = Number(catalogMatch.cost_sar || 0);
+    redPriceSar = cCostSar;
+    unitCostSar = cCostSar;
+    shippingSar = 0;
+    unitSellSar = cSellSar;
+    unitSellYer = Number(catalogMatch.sell_yer || Math.round(cSellSar * rate));
+    commissionSar = Number((cSellSar - cCostSar).toFixed(2));
+  } else if (req.body.red_price_sar !== undefined && sourceType === 'shein') {
     const p = calculateSheinPricing({
       redPrice: Number(req.body.red_price_sar),
       sourceCurrency: 'SAR',
@@ -766,13 +813,13 @@ app.patch('/api/order-items/:id', (req, res) => {
 
   db.prepare(`
     UPDATE order_items
-    SET title=?, sku=?, size=?, color=?, quantity=?, batch_id=?, status=?,
+    SET source_type=?, supplier_name=?, title=?, sku=?, size=?, color=?, quantity=?, batch_id=?, status=?,
         red_price_sar=?, commission_sar=?, shipping_sar=?, unit_cost_sar=?,
         unit_sell_sar=?, unit_sell_yer=?, total_sell_sar=?, total_sell_yer=?,
         sorted_at=?, notes=?
     WHERE id=?
   `).run(
-    title, sku, size, color, quantity, batchId, status,
+    sourceType, supplierName, title, sku, size, color, quantity, batchId, status,
     redPriceSar, commissionSar, shippingSar, unitCostSar,
     unitSellSar, unitSellYer, totalSellSar, totalSellYer,
     sortedAt, notes, id
