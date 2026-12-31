@@ -118,7 +118,47 @@ async function run() {
   assert.ok(archiveStats.data.totalMessages >= 3, 'archive stats should count imported messages');
   assert.ok(archiveStats.data.historyCount >= 3, 'archive stats should count history messages');
 
-  // 9. Clean up test data so store stays spotless
+  // 9. Phase B: Smart Contact Classification (auto supplier/other + manual reclassify)
+  const supSim = await api('/api/whatsapp/simulate', {
+    method: 'POST',
+    body: JSON.stringify({
+      phone: '967778889900',
+      name: 'مؤسسة النور للتجارة',
+      body: 'وصلت بضاعة جديدة أدوات منزلية بسعر الجملة 120 ريال للدرزن',
+    }),
+  });
+  assert.equal(supSim.status, 200, 'supplier simulate should succeed');
+  assert.equal(supSim.data.customer.contact_type, 'supplier', 'wholesale message should auto-classify as supplier');
+  assert.equal(supSim.data.customer.bag_number, null, 'supplier should not consume customer bag_number');
+  assert.equal(supSim.data.outcome.handled, false, 'bot must NOT reply to suppliers');
+
+  const otpSim = await api('/api/whatsapp/simulate', {
+    method: 'POST',
+    body: JSON.stringify({
+      phone: '967775554433',
+      name: 'تنبيهات البنك',
+      body: 'رمز التحقق الخاص بك OTP: 482910 لا تشارك الرمز',
+    }),
+  });
+  assert.equal(otpSim.status, 200, 'other simulate should succeed');
+  assert.equal(otpSim.data.customer.contact_type, 'other', 'OTP message should auto-classify as other');
+
+  const supChats = await api('/api/chats?type=supplier');
+  assert.ok(supChats.data.some((c) => c.phone === '967778889900'), 'supplier filter should include supplier');
+
+  const custOnly = await api('/api/customers');
+  assert.ok(!custOnly.data.some((c) => c.phone === '967778889900'), 'supplier should not appear in customer carts');
+
+  const reclass = await api(`/api/customers/${supSim.data.customer.id}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ contact_type: 'customer' }),
+  });
+  assert.equal(reclass.status, 200, 'manual reclassify should succeed');
+  assert.equal(reclass.data.contact_type, 'customer');
+  assert.equal(reclass.data.classification_source, 'manual');
+  assert.ok(reclass.data.bag_number > 0, 'reclassifying to customer should assign bag_number');
+
+  // 10. Clean up test data so store stays spotless
   await api(`/api/order-items/${itemId}`, { method: 'DELETE' });
   await api('/api/store/reset', { method: 'POST' });
 

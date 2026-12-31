@@ -12,6 +12,8 @@ import {
   findOrCreateCustomer,
   normalizePhone,
   archiveMessage,
+  getKnownSupplierPhones,
+  reclassifyContact,
   getActiveBatch,
   getCustomerSummary,
   clearDemoData,
@@ -21,6 +23,7 @@ import { calculateSheinPricing, buildQuoteReplyAr, buildInvoiceTextAr, formatDua
 import { lookupSheinProduct } from './shein.mjs';
 import { whatsappManager } from './whatsapp.mjs';
 import { parseWhatsAppExportText } from './chatParser.mjs';
+import { classifyContactFromContent } from './classifier.mjs';
 
 const app = express();
 app.use(cors());
@@ -39,7 +42,12 @@ const upload = multer({ storage, limits: { fileSize: 15 * 1024 * 1024 } });
 // ===================== DASHBOARD =====================
 app.get('/api/dashboard', (req, res) => {
   const settings = getSettings();
-  const customersCount = Number(db.prepare('SELECT COUNT(*) AS c FROM customers').get().c || 0);
+  const customersCount = Number(
+    db.prepare("SELECT COUNT(*) AS c FROM customers WHERE COALESCE(contact_type, 'customer') = 'customer'").get().c || 0
+  );
+  const suppliersCount = Number(
+    db.prepare("SELECT COUNT(*) AS c FROM customers WHERE contact_type = 'supplier'").get().c || 0
+  );
   const pendingDrafts = Number(db.prepare("SELECT COUNT(*) AS c FROM messages WHERE status = 'draft'").get().c || 0);
   const activeOrders = db
     .prepare("SELECT * FROM order_items WHERE status NOT IN ('quoted','cancelled')")
@@ -91,6 +99,7 @@ app.get('/api/dashboard', (req, res) => {
     },
     stats: {
       customersCount,
+      suppliersCount,
       totalPieces,
       pendingDrafts,
       quotedItems: Number(quotedItems),
@@ -187,12 +196,8 @@ app.post('/api/whatsapp/simulate', upload.single('image'), async (req, res) => {
   try {
     const { phone, name, body } = req.body;
     if (!phone && !name) {
-      return res.status(400).json({ error: 'يرجى تحديد الزبونة أو رقم الواتساب.' });
+      return res.status(400).json({ error: 'يرجى تحديد جهة الاتصال أو رقم الواتساب.' });
     }
-    const customer = findOrCreateCustomer({
-      phone: phone || `96777${Math.floor(1000000 + Math.random() * 8999999)}`,
-      name: name || '',
-    });
     const mediaUrl = req.file ? `/uploads/${req.file.filename}` : '';
     const mime = req.file?.mimetype || '';
     const mediaName = req.file?.originalname || '';
@@ -205,6 +210,19 @@ app.post('/api/whatsapp/simulate', upload.single('image'), async (req, res) => {
       : mime.startsWith('video/')
       ? 'video'
       : 'document';
+    const initialClass = classifyContactFromContent({
+      text: body || '',
+      contactName: name || '',
+      phone: phone || '',
+      mediaType,
+      knownSupplierPhones: getKnownSupplierPhones(),
+    });
+    const customer = findOrCreateCustomer({
+      phone: phone || `96777${Math.floor(1000000 + Math.random() * 8999999)}`,
+      name: name || '',
+      contactType: req.body?.contact_type || initialClass.contactType,
+      classificationSource: req.body?.contact_type ? 'manual' : 'auto',
+    });
     const outcome = await whatsappManager.ingestCustomerMessage({
       customer,
       body: body || '',
@@ -213,7 +231,8 @@ app.post('/api/whatsapp/simulate', upload.single('image'), async (req, res) => {
       mediaName,
       mediaMime: mime,
     });
-    res.json({ ok: true, customer, outcome });
+    const updatedCustomer = db.prepare('SELECT * FROM customers WHERE id = ?').get(customer.id);
+    res.json({ ok: true, customer: updatedCustomer, outcome });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -235,9 +254,20 @@ app.get('/api/archive/stats', (req, res) => {
       WHERE status != 'rejected'
     `)
     .get();
-  const chatsCount = Number(db.prepare('SELECT COUNT(*) AS c FROM customers').get().c || 0);
+  const typeRows = db
+    .prepare("SELECT COALESCE(contact_type, 'customer') AS ct, COUNT(*) AS c FROM customers GROUP BY ct")
+    .all();
+  const typeCounts = { all: 0, customer: 0, supplier: 0, other: 0 };
+  for (const r of typeRows) {
+    const cnt = Number(r.c || 0);
+    typeCounts.all += cnt;
+    if (r.ct === 'supplier') typeCounts.supplier += cnt;
+    else if (r.ct === 'other') typeCounts.other += cnt;
+    else typeCounts.customer += cnt;
+  }
   res.json({
-    chatsCount,
+    chatsCount: typeCounts.all,
+    typeCounts,
     totalMessages: Number(row?.totalMessages || 0),
     mediaCount: Number(row?.mediaCount || 0),
     deletedPreservedCount: Number(row?.deletedPreservedCount || 0),
@@ -249,8 +279,14 @@ app.get('/api/archive/stats', (req, res) => {
 app.get('/api/chats', (req, res) => {
   const q = String(req.query.q || '').trim();
   const filter = String(req.query.filter || 'all').trim();
+  const contactType = String(req.query.type || 'all').trim();
   const whereClauses = ['1=1'];
   const params = [];
+
+  if (['customer', 'supplier', 'other'].includes(contactType)) {
+    whereClauses.push("COALESCE(c.contact_type, 'customer') = ?");
+    params.push(contactType);
+  }
 
   if (q) {
     const pattern = `%${q}%`;
@@ -296,7 +332,7 @@ app.get('/api/chats/:customerId/messages', (req, res) => {
   const customerId = Number(req.params.customerId);
   const q = String(req.query.q || '').trim();
   const summary = getCustomerSummary(customerId);
-  if (!summary) return res.status(404).json({ error: 'الزبونة غير موجودة' });
+  if (!summary) return res.status(404).json({ error: 'جهة الاتصال غير موجودة' });
   let sql = 'SELECT * FROM messages WHERE customer_id = ?';
   const params = [customerId];
   if (q) {
@@ -336,7 +372,27 @@ app.post('/api/chats/import', memUpload.single('file'), (req, res) => {
     const finalName = contactNameInput || inferredContactSender || 'محادثة مستوردة';
     const finalPhone = phoneInput || `import_${Date.now()}`;
 
-    const customer = findOrCreateCustomer({ phone: finalPhone, name: finalName });
+    const explicitType = ['customer', 'supplier', 'other'].includes(req.body?.contact_type)
+      ? req.body.contact_type
+      : '';
+    const sampleText = parsed.messages
+      .filter((m) => m.direction === 'in')
+      .slice(0, 25)
+      .map((m) => m.body)
+      .join('\n');
+    const inferredClass = classifyContactFromContent({
+      text: sampleText,
+      contactName: finalName,
+      phone: finalPhone,
+      knownSupplierPhones: getKnownSupplierPhones(),
+    });
+
+    const customer = findOrCreateCustomer({
+      phone: finalPhone,
+      name: finalName,
+      contactType: explicitType || inferredClass.contactType,
+      classificationSource: explicitType ? 'manual' : 'auto',
+    });
     const dupCheckStmt = db.prepare(
       'SELECT id FROM messages WHERE customer_id = ? AND direction = ? AND body = ? AND created_at = ? LIMIT 1'
     );
@@ -380,7 +436,7 @@ app.post('/api/chats/:customerId/send', async (req, res) => {
   try {
     const customerId = Number(req.params.customerId);
     const customer = db.prepare('SELECT * FROM customers WHERE id = ?').get(customerId);
-    if (!customer) return res.status(404).json({ error: 'الزبونة غير موجودة' });
+    if (!customer) return res.status(404).json({ error: 'جهة الاتصال غير موجودة' });
     const text = String(req.body?.body || '').trim();
     if (!text) return res.status(400).json({ error: 'الرسالة فارغة' });
     const result = await whatsappManager.sendMessage(customer, text, { isAi: false });
@@ -409,17 +465,31 @@ app.post('/api/messages/:id/reject', (req, res) => {
 
 // ===================== CUSTOMERS & CARTS & PAYMENTS =====================
 app.get('/api/customers', (req, res) => {
-  const rows = db.prepare('SELECT id FROM customers ORDER BY bag_number ASC').all();
+  const typeFilter = String(req.query.type || 'customer').trim();
+  let rows;
+  if (typeFilter === 'all') {
+    rows = db.prepare('SELECT id FROM customers ORDER BY COALESCE(bag_number, 999999) ASC, id DESC').all();
+  } else if (['supplier', 'other'].includes(typeFilter)) {
+    rows = db.prepare('SELECT id FROM customers WHERE contact_type = ? ORDER BY updated_at DESC').all(typeFilter);
+  } else {
+    rows = db
+      .prepare("SELECT id FROM customers WHERE COALESCE(contact_type, 'customer') = 'customer' ORDER BY COALESCE(bag_number, 999999) ASC, id ASC")
+      .all();
+  }
   const list = rows.map((r) => getCustomerSummary(r.id)).filter(Boolean);
   res.json(list);
 });
 
 app.post('/api/customers', (req, res) => {
   try {
-    const { name, phone, city = '', notes = '' } = req.body;
+    const { name, phone, city = '', notes = '', contact_type = 'customer' } = req.body;
     if (!name || !phone) return res.status(400).json({ error: 'الاسم ورقم الواتساب مطلوبان' });
-    const customer = findOrCreateCustomer({ name, phone });
+    const cType = ['customer', 'supplier', 'other'].includes(contact_type) ? contact_type : 'customer';
+    const customer = findOrCreateCustomer({ name, phone, contactType: cType, classificationSource: 'manual' });
     db.prepare('UPDATE customers SET name = ?, city = ?, notes = ? WHERE id = ?').run(name.trim(), city, notes, customer.id);
+    if (cType !== customer.contact_type) {
+      reclassifyContact(customer.id, cType, 'manual');
+    }
     res.json(getCustomerSummary(customer.id));
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -429,13 +499,16 @@ app.post('/api/customers', (req, res) => {
 app.patch('/api/customers/:id', (req, res) => {
   const id = Number(req.params.id);
   const existing = db.prepare('SELECT * FROM customers WHERE id = ?').get(id);
-  if (!existing) return res.status(404).json({ error: 'الزبونة غير موجودة' });
+  if (!existing) return res.status(404).json({ error: 'جهة الاتصال غير موجودة' });
   const name = req.body.name ?? existing.name;
   const city = req.body.city ?? existing.city;
   const notes = req.body.notes ?? existing.notes;
   const ai_enabled = req.body.ai_enabled !== undefined ? (req.body.ai_enabled ? 1 : 0) : existing.ai_enabled;
   db.prepare("UPDATE customers SET name = ?, city = ?, notes = ?, ai_enabled = ?, updated_at = datetime('now','localtime') WHERE id = ?")
     .run(name, city, notes, ai_enabled, id);
+  if (req.body.contact_type && ['customer', 'supplier', 'other'].includes(req.body.contact_type)) {
+    reclassifyContact(id, req.body.contact_type, 'manual');
+  }
   res.json(getCustomerSummary(id));
 });
 

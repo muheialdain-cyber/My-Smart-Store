@@ -163,7 +163,7 @@ export default function DashboardView({ data, onRefresh, onNavigate, onOpenDownl
           <div className="text-2xl font-extrabold text-slate-900">{fmtSar(stats.totalRevenueSar)}</div>
           <div className="text-sm font-bold text-rose-600 mt-0.5">{fmtYer(stats.totalRevenueYer)}</div>
           <div className="text-xs text-slate-400 mt-2">
-            {stats.customersCount} زبونات • {stats.totalPieces} قطعة مؤكدة
+            {stats.customersCount} زبونات{stats.suppliersCount ? ` • ${stats.suppliersCount} تجار` : ''} • {stats.totalPieces} قطعة مؤكدة
           </div>
         </div>
 

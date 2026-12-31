@@ -1,9 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { GoogleGenAI } from '@google/genai';
-import { db, getSettings, getCustomerSummary, getActiveBatch, UPLOADS_DIR } from './db.mjs';
+import { db, getSettings, getCustomerSummary, getActiveBatch, getKnownSupplierPhones, reclassifyContact, UPLOADS_DIR } from './db.mjs';
 import { calculateSheinPricing, buildQuoteReplyAr, buildInvoiceTextAr, formatDualPrice } from './pricing.mjs';
 import { extractSheinLinksAndSku, lookupSheinProduct } from './shein.mjs';
+import { classifyContactFromContent } from './classifier.mjs';
 
 const CONFIRM_REGEX = /(اعتمد|أعتمد|اضيف|أضيف|ضيفي|سجلي|احجزي|خذيه|اطلبي|أطلبي|ابغى هذا|أبغى هذا|اريده|أريده|موافقة|تمام ضيفي|تم اعتمد)/i;
 const BALANCE_REGEX = /(كم حساب|كم الاجمال|كم الإجمال|فاتورت|الفاتور|كم علي|كم الباقي|كم المتبقي|حسابي)/i;
@@ -69,7 +70,11 @@ async function analyzeWithGemini({ apiKey, model, customer, text, imageLocalPath
     .join('\n');
 
   const systemInstruction = `أنتِ مساعدة ذكية لتطبيق «متجري الذكي» للتسوق عبر واتساب في اليمن/السعودية.
-مهمتك تحليل رسائل وصور الزبونات بدقة وإرجاع JSON منظم فقط:
+مهمتك تحليل رسائل وصور جهات الاتصال بدقة وإرجاع JSON منظم فقط:
+- صنّفي المرسل في contact_type:
+  * "customer": زبونة تستفسر عن منتج أو تطلب من شي إن أو الكتالوج أو تسأل عن حسابها/سلتها.
+  * "supplier": تاجر أو مورد أدوات منزلية/تجميل يعرض بضاعة جملة أو قوائم أسعار أو يتحدث عن توريد/فواتير موردين.
+  * "other": محادثة عائلية/شخصية، رمز تحقق/بنك، أو مندوب/شركة شحن لا علاقة له بالشراء.
 - إذا أرسلت الزبونة صورة من موقع SHEIN (شي إن): استخرجي اسم المنتج، كود SKU إن ظهر، السعر الأحمر بعد الخصم (visible_red_price) والسعر الأصلي (visible_original_price) والعملة (SAR أو USD)، المقاس، واللون.
 - إذا كانت الصورة أو الرسالة تطابق منتجاً من كتالوج التجار المحليين أدناه، حددي matched_catalog_id.
 - إذا أكدت الزبونة الطلب (مثل: اعتمدي، أضيفيه، خذيه، سجلي لي مقاس M)، اجعلي intent = "confirm_order".
@@ -80,13 +85,13 @@ async function analyzeWithGemini({ apiKey, model, customer, text, imageLocalPath
 كتالوج التجار المحليين الحالي:
 ${catalogSummary || '(لا توجد منتجات محلية بعد)'}
 
-آخر رسائل المحادثة مع الزبونة (${customer.name}):
+آخر رسائل المحادثة مع (${customer.name}):
 ${historyText || '(بداية المحادثة)'}`;
 
   const inputParts = [
     {
       type: 'text',
-      text: `رسالة الزبونة الحالية: ${text || '(أرسلت صورة بدون نص)'}`,
+      text: `رسالة المرسل الحالية: ${text || '(أرسل صورة بدون نص)'}`,
     },
   ];
 
@@ -105,6 +110,7 @@ ${historyText || '(بداية المحادثة)'}`;
   const schema = {
     type: 'object',
     properties: {
+      contact_type: { type: 'string', enum: ['customer', 'supplier', 'other'] },
       intent: {
         type: 'string',
         enum: ['price_inquiry', 'confirm_order', 'check_balance', 'order_status', 'general_chat', 'needs_human'],
@@ -141,14 +147,48 @@ ${historyText || '(بداية المحادثة)'}`;
 
 /**
  * Full multimodal customer message pipeline:
- * 1) Understands text, image, SHEIN link, SKU, catalog product, confirmation, or balance query.
- * 2) Uses Gemini Interactions API if API key is set; otherwise uses smart local Arabic engine.
- * 3) Auto-quotes or auto-adds confirmed item to customer's cart when appropriate.
- * 4) Returns { analysis, replyText, createdItem, quotedItem } for auto-send or wife approval!
+ * 1) Classifies sender (customer vs supplier vs other) when not manually locked.
+ * 2) Understands text, image, SHEIN link, SKU, catalog product, confirmation, or balance query.
+ * 3) Uses Gemini Interactions API if API key is set; otherwise uses smart local Arabic engine.
+ * 4) Auto-quotes or auto-adds confirmed item to customer's cart when appropriate.
+ * 5) Returns { analysis, replyText, createdItem, quotedItem } for auto-send or wife approval!
  */
 export async function processCustomerMessage({ customer, body = '', mediaUrl = '', mediaType = 'text' }) {
   const settings = getSettings();
   const text = (body || '').trim();
+  const knownSupplierPhones = getKnownSupplierPhones();
+
+  // Fast heuristic classification before calling Gemini or generating customer replies
+  const preClass = classifyContactFromContent({
+    text,
+    contactName: customer.name,
+    phone: customer.phone,
+    mediaType,
+    knownSupplierPhones,
+  });
+
+  if (customer.classification_source !== 'manual' && preClass.contactType !== 'customer') {
+    const updated = reclassifyContact(customer.id, preClass.contactType, 'auto');
+    if (updated && updated.contact_type !== 'customer') {
+      return {
+        skipReply: true,
+        contactClassification: preClass,
+        analysis: { intent: 'classified_non_customer', contact_type: updated.contact_type, reason: preClass.reason },
+        replyText: '',
+        createdItem: null,
+      };
+    }
+  }
+
+  if (customer.contact_type && customer.contact_type !== 'customer') {
+    return {
+      skipReply: true,
+      analysis: { intent: 'non_customer_muted', contact_type: customer.contact_type },
+      replyText: '',
+      createdItem: null,
+    };
+  }
+
   const sheinExtracted = extractSheinLinksAndSku(text);
   const localAttrs = extractAttributesLocal(text);
   const catalogItems = db.prepare('SELECT * FROM catalog_items WHERE in_stock = 1').all();
@@ -180,6 +220,31 @@ export async function processCustomerMessage({ customer, body = '', mediaUrl = '
       usedGemini = true;
     } catch (err) {
       console.error('[AI] Gemini call failed, falling back to local engine:', err.message);
+    }
+  }
+
+  // Apply Gemini contact classification if contact isn't manually locked
+  if (usedGemini && geminiResult?.contact_type && customer.classification_source !== 'manual') {
+    const postClass = classifyContactFromContent({
+      text,
+      contactName: customer.name,
+      phone: customer.phone,
+      mediaType,
+      knownSupplierPhones,
+      aiSuggestedType: geminiResult.contact_type,
+    });
+    if (postClass.contactType !== 'customer') {
+      const updated = reclassifyContact(customer.id, postClass.contactType, 'auto');
+      if (updated && updated.contact_type !== 'customer') {
+        return {
+          skipReply: true,
+          usedGemini,
+          contactClassification: postClass,
+          analysis: { ...geminiResult, contact_type: updated.contact_type, reason: postClass.reason },
+          replyText: '',
+          createdItem: null,
+        };
+      }
     }
   }
 

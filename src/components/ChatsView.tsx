@@ -21,6 +21,7 @@ import {
   AlertTriangle,
   History,
   Maximize2,
+  Store,
 } from 'lucide-react';
 import { Customer, ChatMessage, ArchiveStats } from '../types';
 import { apiFetch, fmtSar, fmtYer, openWhatsAppDirect } from '../api';
@@ -29,10 +30,35 @@ interface Props {
   onGlobalRefresh: () => void;
 }
 
+const CONTACT_TYPE_META: Record<
+  'customer' | 'supplier' | 'other',
+  { label: string; shortLabel: string; badgeClass: string; avatarClass: string }
+> = {
+  customer: {
+    label: 'زبونة',
+    shortLabel: '🛍️ زبونة',
+    badgeClass: 'bg-rose-100 text-rose-700 border-rose-200',
+    avatarClass: 'from-rose-500 to-pink-600',
+  },
+  supplier: {
+    label: 'تاجر / مورد',
+    shortLabel: '🏪 تاجر',
+    badgeClass: 'bg-purple-100 text-purple-800 border-purple-200',
+    avatarClass: 'from-purple-600 to-indigo-600',
+  },
+  other: {
+    label: 'محادثة أخرى',
+    shortLabel: '💬 أخرى',
+    badgeClass: 'bg-slate-100 text-slate-700 border-slate-200',
+    avatarClass: 'from-slate-500 to-slate-700',
+  },
+};
+
 export default function ChatsView({ onGlobalRefresh }: Props) {
   const [chats, setChats] = useState<Customer[]>([]);
   const [archiveStats, setArchiveStats] = useState<ArchiveStats | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
+  const [contactTypeTab, setContactTypeTab] = useState<'all' | 'customer' | 'supplier' | 'other'>('all');
   const [chatFilter, setChatFilter] = useState<'all' | 'drafts' | 'deleted' | 'media'>('all');
   const [threadSearch, setThreadSearch] = useState('');
 
@@ -62,6 +88,7 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
   const [importName, setImportName] = useState('');
   const [importPhone, setImportPhone] = useState('');
   const [importOwnerName, setImportOwnerName] = useState('');
+  const [importContactType, setImportContactType] = useState<'auto' | 'customer' | 'supplier' | 'other'>('auto');
   const [importSenders, setImportSenders] = useState<Array<{ name: string; count: number }>>([]);
   const [importPreviewCount, setImportPreviewCount] = useState<number | null>(null);
   const [importLoading, setImportLoading] = useState(false);
@@ -73,10 +100,11 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
 
   const endRef = useRef<HTMLDivElement>(null);
 
-  async function loadChats(q = searchQuery, f = chatFilter) {
+  async function loadChats(q = searchQuery, f = chatFilter, t = contactTypeTab) {
     const qs = new URLSearchParams();
     if (q.trim()) qs.set('q', q.trim());
     if (f !== 'all') qs.set('filter', f);
+    if (t !== 'all') qs.set('type', t);
     const queryStr = qs.toString() ? `?${qs.toString()}` : '';
     const [list, stats] = await Promise.all([
       apiFetch<Customer[]>(`/api/chats${queryStr}`),
@@ -102,10 +130,10 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
   }
 
   useEffect(() => {
-    loadChats(searchQuery, chatFilter);
-    const t = setInterval(() => loadChats(searchQuery, chatFilter), 6000);
+    loadChats(searchQuery, chatFilter, contactTypeTab);
+    const t = setInterval(() => loadChats(searchQuery, chatFilter, contactTypeTab), 6000);
     return () => clearInterval(t);
-  }, [searchQuery, chatFilter]);
+  }, [searchQuery, chatFilter, contactTypeTab]);
 
   useEffect(() => {
     if (selectedId) loadThread(selectedId, threadSearch);
@@ -169,6 +197,17 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
     await loadChats();
   }
 
+  async function changeContactType(nextType: 'customer' | 'supplier' | 'other') {
+    if (!activeCustomer) return;
+    await apiFetch(`/api/customers/${activeCustomer.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ contact_type: nextType }),
+    });
+    await loadThread(activeCustomer.id);
+    await loadChats();
+    onGlobalRefresh();
+  }
+
   async function handleSimulateSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (!simBody.trim() && !simFile) return;
@@ -222,6 +261,7 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
       fd.append('name', importName);
       fd.append('phone', importPhone);
       fd.append('ownerName', importOwnerName);
+      if (importContactType !== 'auto') fd.append('contact_type', importContactType);
       const res = await apiFetch('/api/chats/import', { method: 'POST', body: fd });
       setImportNotice(`تم أرشفة ${res.importedCount} رسالة بنجاح (تخطي ${res.skippedCount} مكررة) ✓`);
       await loadChats();
@@ -408,6 +448,27 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
         {/* Customers Chat Sidebar */}
         <div className="lg:col-span-4 border-b lg:border-b-0 lg:border-l border-slate-200 flex flex-col max-h-[660px]">
           <div className="p-3 border-b border-slate-100 bg-slate-50/70 space-y-2">
+            {/* Contact Classification Tabs */}
+            <div className="grid grid-cols-4 gap-1 bg-slate-200/70 p-1 rounded-xl">
+              {[
+                { id: 'all', label: `الكل (${archiveStats?.typeCounts?.all ?? chats.length})` },
+                { id: 'customer', label: `🛍️ زبونات (${archiveStats?.typeCounts?.customer ?? 0})` },
+                { id: 'supplier', label: `🏪 تجار (${archiveStats?.typeCounts?.supplier ?? 0})` },
+                { id: 'other', label: `💬 أخرى (${archiveStats?.typeCounts?.other ?? 0})` },
+              ].map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => setContactTypeTab(t.id as any)}
+                  className={`py-1.5 px-1 rounded-lg text-[10px] font-extrabold transition cursor-pointer truncate ${
+                    contactTypeTab === t.id ? 'bg-white text-rose-700 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+
             <div className="relative">
               <Search className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
               <input
@@ -444,47 +505,56 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
                 لا توجد محادثات مطابقة. ستُؤرشف جميع المحادثات تلقائياً عند ربط واتساب أو استيراد سجل محادثة.
               </div>
             )}
-            {chats.map((c) => (
-              <button
-                key={c.id}
-                onClick={() => {
-                  setSelectedId(c.id);
-                  setThreadSearch('');
-                }}
-                className={`w-full text-right p-3.5 transition flex items-start gap-3 cursor-pointer ${
-                  selectedId === c.id ? 'bg-rose-50/80' : 'hover:bg-slate-50'
-                }`}
-              >
-                <div className="w-10 h-10 rounded-full bg-gradient-to-br from-rose-500 to-pink-600 text-white font-bold text-sm flex items-center justify-center shrink-0">
-                  {c.bag_number ? `#${c.bag_number}` : '💬'}
-                </div>
-                <div className="flex-1 min-w-0">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-bold text-sm text-slate-900 truncate">{c.name}</span>
-                    <div className="flex items-center gap-1 shrink-0">
-                      {Number(c.deleted_count || 0) > 0 && (
-                        <span className="bg-red-100 text-red-700 text-[10px] font-extrabold px-1.5 py-0.5 rounded-full" title="رسائل محذوفة من واتساب ومحتفظ بها">
-                          🗑️ {c.deleted_count}
+            {chats.map((c) => {
+              const cType = c.contact_type || 'customer';
+              const meta = CONTACT_TYPE_META[cType];
+              return (
+                <button
+                  key={c.id}
+                  onClick={() => {
+                    setSelectedId(c.id);
+                    setThreadSearch('');
+                  }}
+                  className={`w-full text-right p-3.5 transition flex items-start gap-3 cursor-pointer ${
+                    selectedId === c.id ? 'bg-rose-50/80' : 'hover:bg-slate-50'
+                  }`}
+                >
+                  <div
+                    className={`w-10 h-10 rounded-full bg-gradient-to-br ${meta.avatarClass} text-white font-bold text-sm flex items-center justify-center shrink-0`}
+                  >
+                    {cType === 'customer' && c.bag_number ? `#${c.bag_number}` : cType === 'supplier' ? <Store className="w-4 h-4" /> : '💬'}
+                  </div>
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className="font-bold text-sm text-slate-900 truncate">{c.name}</span>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded-full border ${meta.badgeClass}`}>
+                          {meta.shortLabel}
                         </span>
-                      )}
-                      {Number(c.draft_count || 0) > 0 && (
-                        <span className="bg-amber-100 text-amber-800 text-[10px] font-extrabold px-2 py-0.5 rounded-full">
-                          {c.draft_count} مسودة
-                        </span>
-                      )}
+                        {Number(c.deleted_count || 0) > 0 && (
+                          <span className="bg-red-100 text-red-700 text-[10px] font-extrabold px-1.5 py-0.5 rounded-full" title="رسائل محذوفة من واتساب ومحتفظ بها">
+                            🗑️ {c.deleted_count}
+                          </span>
+                        )}
+                        {Number(c.draft_count || 0) > 0 && (
+                          <span className="bg-amber-100 text-amber-800 text-[10px] font-extrabold px-2 py-0.5 rounded-full">
+                            {c.draft_count}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <div className="text-xs text-slate-500 truncate mt-0.5">
+                      {c.last_message || c.phone}
+                    </div>
+                    <div className="flex items-center gap-2 mt-1 text-[10px] text-slate-400">
+                      <span>{c.phone}</span>
+                      {Number(c.total_messages || 0) > 0 && <span>• {c.total_messages} رسالة</span>}
+                      {cType === 'customer' && !c.ai_enabled && <span className="text-amber-600 font-bold">• البوت متوقف</span>}
                     </div>
                   </div>
-                  <div className="text-xs text-slate-500 truncate mt-0.5">
-                    {c.last_message || c.phone}
-                  </div>
-                  <div className="flex items-center gap-2 mt-1 text-[10px] text-slate-400">
-                    <span>{c.phone}</span>
-                    {Number(c.total_messages || 0) > 0 && <span>• {c.total_messages} رسالة</span>}
-                    {!c.ai_enabled && <span className="text-amber-600 font-bold">• البوت متوقف</span>}
-                  </div>
-                </div>
-              </button>
-            ))}
+                </button>
+              );
+            })}
           </div>
         </div>
 
@@ -500,21 +570,48 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
               <div className="p-3.5 bg-white border-b border-slate-200 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="flex items-center gap-3">
-                    <div className="w-10 h-10 rounded-full bg-rose-100 text-rose-700 font-extrabold flex items-center justify-center">
-                      {activeCustomer.bag_number ? `#${activeCustomer.bag_number}` : '💬'}
+                    <div
+                      className={`w-10 h-10 rounded-full font-extrabold flex items-center justify-center ${
+                        (activeCustomer.contact_type || 'customer') === 'supplier'
+                          ? 'bg-purple-100 text-purple-700'
+                          : (activeCustomer.contact_type || 'customer') === 'other'
+                          ? 'bg-slate-200 text-slate-700'
+                          : 'bg-rose-100 text-rose-700'
+                      }`}
+                    >
+                      {(activeCustomer.contact_type || 'customer') === 'customer' && activeCustomer.bag_number
+                        ? `#${activeCustomer.bag_number}`
+                        : (activeCustomer.contact_type || 'customer') === 'supplier'
+                        ? <Store className="w-5 h-5" />
+                        : '💬'}
                     </div>
                     <div>
-                      <div className="font-bold text-slate-900 text-sm">{activeCustomer.name}</div>
+                      <div className="flex items-center gap-2">
+                        <span className="font-bold text-slate-900 text-sm">{activeCustomer.name}</span>
+                        <span
+                          className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                            CONTACT_TYPE_META[activeCustomer.contact_type || 'customer'].badgeClass
+                          }`}
+                        >
+                          {CONTACT_TYPE_META[activeCustomer.contact_type || 'customer'].label}
+                          {activeCustomer.classification_source === 'manual' ? ' (يدوي)' : ' (ذكي)'}
+                        </span>
+                      </div>
                       <div className="text-xs text-slate-500">
-                        {activeCustomer.phone} • السلة: {activeCustomer.totals?.confirmed_count || 0} قطع • المتبقي:{' '}
-                        <strong className="text-rose-600">
-                          {fmtSar(activeCustomer.totals?.remaining_sar)} ({fmtYer(activeCustomer.totals?.remaining_yer)})
-                        </strong>
+                        {activeCustomer.phone}
+                        {(activeCustomer.contact_type || 'customer') === 'customer' && (
+                          <>
+                            {' '}• السلة: {activeCustomer.totals?.confirmed_count || 0} قطع • المتبقي:{' '}
+                            <strong className="text-rose-600">
+                              {fmtSar(activeCustomer.totals?.remaining_sar)} ({fmtYer(activeCustomer.totals?.remaining_yer)})
+                            </strong>
+                          </>
+                        )}
                       </div>
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     {activeCustomer.phone && !activeCustomer.phone.startsWith('import_') && (
                       <button
                         type="button"
@@ -525,27 +622,64 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
                         فتح في واتساب
                       </button>
                     )}
-                    <button
-                      onClick={toggleCustomerAi}
-                      className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
-                        activeCustomer.ai_enabled
-                          ? 'bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100'
-                          : 'bg-amber-50 text-amber-700 border border-amber-200 hover:bg-amber-100'
-                      }`}
-                    >
-                      {activeCustomer.ai_enabled ? (
-                        <>
-                          <PauseCircle className="w-4 h-4" />
-                          البوت مفعّل (اضغطي للإيقاف)
-                        </>
-                      ) : (
-                        <>
-                          <PlayCircle className="w-4 h-4" />
-                          البوت متوقف (تدخل يدوي)
-                        </>
-                      )}
-                    </button>
+                    {(activeCustomer.contact_type || 'customer') === 'customer' && (
+                      <button
+                        onClick={toggleCustomerAi}
+                        className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
+                          activeCustomer.ai_enabled
+                            ? 'bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100'
+                            : 'bg-amber-50 text-amber-700 border border-amber-200 hover:bg-amber-100'
+                        }`}
+                      >
+                        {activeCustomer.ai_enabled ? (
+                          <>
+                            <PauseCircle className="w-4 h-4" />
+                            البوت مفعّل (اضغطي للإيقاف)
+                          </>
+                        ) : (
+                          <>
+                            <PlayCircle className="w-4 h-4" />
+                            البوت متوقف (تدخل يدوي)
+                          </>
+                        )}
+                      </button>
+                    )}
                   </div>
+                </div>
+
+                {/* 1-Click Manual Contact Classification Bar */}
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-100">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[11px] font-bold text-slate-500">تصنيف يدوي سريع:</span>
+                    {(['customer', 'supplier', 'other'] as const).map((ct) => {
+                      const activeType = (activeCustomer.contact_type || 'customer') === ct;
+                      return (
+                        <button
+                          key={ct}
+                          type="button"
+                          onClick={() => changeContactType(ct)}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition cursor-pointer ${
+                            activeType
+                              ? ct === 'customer'
+                                ? 'bg-rose-600 text-white border-rose-600'
+                                : ct === 'supplier'
+                                ? 'bg-purple-600 text-white border-purple-600'
+                                : 'bg-slate-800 text-white border-slate-800'
+                              : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                          }`}
+                        >
+                          {CONTACT_TYPE_META[ct].shortLabel}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {(activeCustomer.contact_type || 'customer') !== 'customer' && (
+                    <span className="text-[11px] font-semibold text-purple-700">
+                      {activeCustomer.contact_type === 'supplier'
+                        ? '🏪 في قائمة التجار — لا يرد البوت تلقائياً'
+                        : '💬 محادثة أخرى — البوت متوقف تلقائياً'}
+                    </span>
+                  )}
                 </div>
 
                 {/* Search inside this thread */}
@@ -818,6 +952,20 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
                     className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"
                   />
                 )}
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-600 mb-1">تصنيف المحادثة</label>
+                <select
+                  value={importContactType}
+                  onChange={(e) => setImportContactType(e.target.value as any)}
+                  className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"
+                >
+                  <option value="auto">تصنيف تلقائي ذكي من محتوى الرسائل</option>
+                  <option value="customer">🛍️ زبونة</option>
+                  <option value="supplier">🏪 تاجر / مورد</option>
+                  <option value="other">💬 محادثة أخرى</option>
+                </select>
               </div>
 
               {importNotice && (

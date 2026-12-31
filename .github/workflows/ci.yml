@@ -34,6 +34,7 @@ jobs:
           node --check server/ai.mjs
           node --check server/whatsapp.mjs
           node --check server/chatParser.mjs
+          node --check server/classifier.mjs
           node --check scripts/import-whatsapp-chat.mjs
 
       - name: Build production frontend

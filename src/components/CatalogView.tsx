@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Plus, Trash2, Store, Image as ImageIcon, X, Tag } from 'lucide-react';
-import { CatalogItem } from '../types';
+import { CatalogItem, Customer } from '../types';
 import { apiFetch, fmtSar, fmtYer } from '../api';
 
 interface Props {
@@ -9,6 +9,7 @@ interface Props {
 
 export default function CatalogView({ onGlobalRefresh }: Props) {
   const [items, setItems] = useState<CatalogItem[]>([]);
+  const [suppliers, setSuppliers] = useState<Customer[]>([]);
   const [filterCat, setFilterCat] = useState('الكل');
   const [search, setSearch] = useState('');
   const [showAdd, setShowAdd] = useState(false);
@@ -25,7 +26,12 @@ export default function CatalogView({ onGlobalRefresh }: Props) {
   const [file, setFile] = useState<File | null>(null);
 
   async function load() {
-    setItems(await apiFetch<CatalogItem[]>('/api/catalog'));
+    const [catList, supList] = await Promise.all([
+      apiFetch<CatalogItem[]>('/api/catalog'),
+      apiFetch<Customer[]>('/api/chats?type=supplier'),
+    ]);
+    setItems(catList);
+    setSuppliers(supList);
   }
 
   useEffect(() => {
@@ -228,6 +234,25 @@ export default function CatalogView({ onGlobalRefresh }: Props) {
                   className="rounded-xl border border-slate-200 px-3 py-2 text-sm"
                 />
               </div>
+              {suppliers.length > 0 && (
+                <select
+                  defaultValue=""
+                  onChange={(e) => {
+                    const sup = suppliers.find((s) => String(s.id) === e.target.value);
+                    if (sup) {
+                      setForm({ ...form, supplier_name: sup.name, supplier_phone: sup.phone });
+                    }
+                  }}
+                  className="w-full rounded-xl border border-purple-200 bg-purple-50/50 px-3 py-2 text-xs font-bold text-purple-900"
+                >
+                  <option value="">🏪 اختيار سريع من التجار المصنّفين في واتساب...</option>
+                  {suppliers.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name} ({s.phone})
+                    </option>
+                  ))}
+                </select>
+              )}
               <div className="grid grid-cols-2 gap-2">
                 <input
                   required

@@ -21,8 +21,11 @@ import {
   markMessageRevoked,
   markMessageEdited,
   formatLocalDateTime,
+  getKnownSupplierPhones,
+  reclassifyContact,
 } from './db.mjs';
 import { processCustomerMessage } from './ai.mjs';
+import { classifyContactFromContent } from './classifier.mjs';
 
 const logger = pino({ level: 'silent' });
 
@@ -529,7 +532,18 @@ class WhatsAppManager {
     const waMsgId = msg.key?.id || '';
     const waTimestamp = toTimestampMs(msg.messageTimestamp);
     const identity = this.resolveContactIdentity(remoteJid, msg.key, !msg.key?.fromMe ? msg.pushName : '');
-    const customer = findOrCreateCustomer(identity);
+    const initialClass = classifyContactFromContent({
+      text: body,
+      contactName: identity.name,
+      phone: identity.phone,
+      mediaType,
+      knownSupplierPhones: getKnownSupplierPhones(),
+    });
+    const customer = findOrCreateCustomer({
+      ...identity,
+      contactType: initialClass.contactType,
+      classificationSource: 'auto',
+    });
 
     if (msg.key?.fromMe) {
       if (waMsgId && this.recentBotMsgIds.has(waMsgId)) {
@@ -572,6 +586,9 @@ class WhatsAppManager {
         isAi: 0,
         isHistory: 1,
       });
+      if (inserted && customer.classification_source !== 'manual' && initialClass.contactType !== 'customer') {
+        reclassifyContact(customer.id, initialClass.contactType, 'auto');
+      }
       return { archived: inserted, direction: 'in', downloadedMedia };
     }
 
@@ -620,6 +637,25 @@ class WhatsAppManager {
 
     db.prepare("UPDATE customers SET updated_at = datetime('now','localtime') WHERE id = ?").run(customer.id);
 
+    // Ensure heuristic contact classification runs even when bot is in manual mode
+    if (customer.classification_source !== 'manual') {
+      const heuristic = classifyContactFromContent({
+        text: body,
+        contactName: customer.name,
+        phone: customer.phone,
+        mediaType,
+        knownSupplierPhones: getKnownSupplierPhones(),
+      });
+      if (heuristic.contactType !== 'customer' && heuristic.contactType !== customer.contact_type) {
+        customer = reclassifyContact(customer.id, heuristic.contactType, 'auto') || customer;
+      }
+    }
+
+    // Never send customer bot replies to suppliers or personal/other chats
+    if (customer.contact_type && customer.contact_type !== 'customer') {
+      return { handled: false, reason: `classified_${customer.contact_type}`, contact_type: customer.contact_type };
+    }
+
     const settings = getSettings();
     const botMode = settings.bot_mode || 'approve';
 
@@ -630,6 +666,13 @@ class WhatsAppManager {
 
     // 2. Run AI analysis & pricing engine
     const result = await processCustomerMessage({ customer, body, mediaUrl, mediaType });
+    if (result?.skipReply) {
+      return {
+        handled: false,
+        reason: `classified_${result.contactClassification?.contactType || 'non_customer'}`,
+        analysis: result.analysis,
+      };
+    }
 
     // 3. Decide: auto-send vs save as approval draft
     const shouldAutoSend = botMode === 'auto' && !result.analysis?.needs_red_price;

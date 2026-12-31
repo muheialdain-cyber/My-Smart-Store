@@ -19,6 +19,7 @@ import {
   IncomingNativeMessage,
 } from './nativeWhatsApp';
 import { parseWhatsAppExportText } from './utils/whatsappExportParser';
+import { classifyContactFromContent, ContactType } from './utils/contactClassifier';
 
 const STORAGE_KEY = 'my_smart_store_v2';
 
@@ -42,6 +43,33 @@ function nowStr(tsMs?: number) {
 
 function nextBagNum(st: DemoState) {
   return Math.max(0, ...st.customers.map((x) => Number(x.bag_number || 0))) + 1;
+}
+
+function getLocalKnownSupplierPhones(st: DemoState): string[] {
+  return [
+    ...st.catalog.map((c) => c.supplier_phone).filter(Boolean),
+    ...st.customers.filter((c) => c.contact_type === 'supplier').map((c) => c.phone).filter(Boolean),
+  ];
+}
+
+function reclassifyLocalContact(
+  st: DemoState,
+  c: Customer,
+  nextType: ContactType,
+  source: 'auto' | 'manual' = 'manual'
+) {
+  if (source === 'auto' && c.classification_source === 'manual') return;
+  c.contact_type = nextType;
+  c.classification_source = source;
+  if (nextType === 'customer') {
+    if (!c.bag_number) c.bag_number = nextBagNum(st);
+    if (source === 'manual') c.ai_enabled = 1;
+  } else {
+    c.ai_enabled = 0;
+    const hasOrders = st.items.some((it) => it.customer_id === c.id && it.status !== 'cancelled');
+    if (!hasOrders) c.bag_number = null;
+  }
+  c.updated_at = nowStr();
 }
 
 function createInitialState(): DemoState {
@@ -273,6 +301,15 @@ export async function ingestIncomingPhoneMessage(incoming: IncomingNativeMessage
     return false;
   }
 
+  const knownSup = getLocalKnownSupplierPhones(st);
+  const preClass = classifyContactFromContent({
+    text,
+    contactName: displayName,
+    phone: cleanPhone,
+    mediaType: incoming.mediaType || 'text',
+    knownSupplierPhones: knownSup,
+  });
+
   let c = st.customers.find(
     (x) =>
       (cleanPhone && x.phone === cleanPhone) ||
@@ -281,16 +318,21 @@ export async function ingestIncomingPhoneMessage(incoming: IncomingNativeMessage
   );
 
   if (!c) {
-    const bag = nextBagNum(st);
+    const cType = preClass.contactType;
+    const bag = cType === 'customer' ? nextBagNum(st) : null;
+    const defaultLabel =
+      cType === 'supplier' ? `تاجر ${cleanPhone || ''}`.trim() : cType === 'other' ? `محادثة ${cleanPhone || ''}`.trim() : `زبونة #${bag}`;
     c = {
       id: ++st.nextId,
       phone: cleanPhone || displayName,
       jid: incoming.jid || (cleanPhone ? `${cleanPhone}@s.whatsapp.net` : ''),
-      name: displayName || `زبونة #${bag}`,
+      name: displayName || defaultLabel,
       bag_number: bag,
       city: '',
       notes: '',
-      ai_enabled: 1,
+      ai_enabled: cType === 'customer' ? 1 : 0,
+      contact_type: cType,
+      classification_source: 'auto',
       created_at: nowStr(),
       updated_at: nowStr(),
     };
@@ -300,8 +342,11 @@ export async function ingestIncomingPhoneMessage(incoming: IncomingNativeMessage
       c.jid = incoming.jid;
     }
     if (cleanPhone && (!c.phone || !/^\d+$/.test(c.phone))) c.phone = cleanPhone;
-    if (displayName && displayName !== cleanPhone && (c.name.startsWith('زبونة #') || c.name === c.phone)) {
+    if (displayName && displayName !== cleanPhone && (c.name.startsWith('زبونة #') || c.name.startsWith('تاجر ') || c.name.startsWith('محادثة ') || c.name === c.phone)) {
       c.name = displayName;
+    }
+    if (c.classification_source !== 'manual' && preClass.contactType !== 'customer') {
+      reclassifyLocalContact(st, c, preClass.contactType, 'auto');
     }
     c.updated_at = nowStr();
   }
@@ -346,6 +391,13 @@ export async function ingestIncomingPhoneMessage(incoming: IncomingNativeMessage
   }
 
   if (incoming.isHistory || evType === 'history') {
+    saveState(st);
+    return true;
+  }
+
+  // Only customers receive automated store bot replies
+  const activeType = c.contact_type || 'customer';
+  if (activeType !== 'customer') {
     saveState(st);
     return true;
   }
@@ -568,7 +620,8 @@ export async function handleDemoRequest(url: string, options: RequestInit = {}):
         has_gemini_key: Boolean(st.settings.gemini_api_key),
       },
       stats: {
-        customersCount: st.customers.length,
+        customersCount: st.customers.filter((c) => (c.contact_type || 'customer') === 'customer').length,
+        suppliersCount: st.customers.filter((c) => c.contact_type === 'supplier').length,
         totalPieces: active.reduce((s, i) => s + i.quantity, 0),
         pendingDrafts: drafts.length,
         quotedItems: st.items.filter((i) => i.status === 'quoted').length,
@@ -637,8 +690,16 @@ export async function handleDemoRequest(url: string, options: RequestInit = {}):
 
   if (pathname === '/api/archive/stats') {
     const activeMsgs = st.messages.filter((m) => m.status !== 'rejected');
+    const typeCounts = { all: st.customers.length, customer: 0, supplier: 0, other: 0 };
+    for (const c of st.customers) {
+      const ct = c.contact_type || 'customer';
+      if (ct === 'supplier') typeCounts.supplier++;
+      else if (ct === 'other') typeCounts.other++;
+      else typeCounts.customer++;
+    }
     return {
       chatsCount: st.customers.length,
+      typeCounts,
       totalMessages: activeMsgs.length,
       mediaCount: activeMsgs.filter((m) => Boolean(m.media_url) || (m.media_type && m.media_type !== 'text')).length,
       deletedPreservedCount: activeMsgs.filter((m) => Boolean(m.is_deleted_remote)).length,
@@ -650,6 +711,7 @@ export async function handleDemoRequest(url: string, options: RequestInit = {}):
   if (pathname === '/api/chats') {
     const q = (params.get('q') || '').trim().toLowerCase();
     const filter = (params.get('filter') || 'all').trim();
+    const typeFilter = (params.get('type') || 'all').trim();
     const enriched = st.customers
       .map((c) => {
         const msgs = st.messages
@@ -658,6 +720,8 @@ export async function handleDemoRequest(url: string, options: RequestInit = {}):
         const last = msgs[msgs.length - 1];
         return {
           ...c,
+          contact_type: c.contact_type || 'customer',
+          classification_source: c.classification_source || 'auto',
           last_message: last?.body || '',
           last_message_at: last?.created_at || c.updated_at,
           draft_count: msgs.filter((m) => m.status === 'draft').length,
@@ -668,6 +732,9 @@ export async function handleDemoRequest(url: string, options: RequestInit = {}):
         };
       })
       .filter((c) => {
+        if (['customer', 'supplier', 'other'].includes(typeFilter) && (c.contact_type || 'customer') !== typeFilter) {
+          return false;
+        }
         if (filter === 'drafts' && !c.draft_count) return false;
         if (filter === 'deleted' && !c.deleted_count) return false;
         if (filter === 'media' && !c.media_count) return false;
@@ -736,11 +803,28 @@ export async function handleDemoRequest(url: string, options: RequestInit = {}):
     const finalName = contactNameInput || inferredContactSender || 'محادثة مستوردة';
     const finalPhone = phoneInput || `import_${Date.now()}`;
 
+    const explicitType = ['customer', 'supplier', 'other'].includes(body.contact_type)
+      ? (body.contact_type as ContactType)
+      : null;
+    const sampleText = parsed.messages
+      .filter((m) => m.direction === 'in')
+      .slice(0, 25)
+      .map((m) => m.body)
+      .join('\n');
+    const inferredType =
+      explicitType ||
+      classifyContactFromContent({
+        text: sampleText,
+        contactName: finalName,
+        phone: finalPhone,
+        knownSupplierPhones: getLocalKnownSupplierPhones(st),
+      }).contactType;
+
     let c = st.customers.find(
       (x) => (phoneInput && x.phone === phoneInput) || (!phoneInput && x.name.toLowerCase() === finalName.toLowerCase())
     );
     if (!c) {
-      const bag = nextBagNum(st);
+      const bag = inferredType === 'customer' ? nextBagNum(st) : null;
       c = {
         id: ++st.nextId,
         phone: finalPhone,
@@ -749,11 +833,15 @@ export async function handleDemoRequest(url: string, options: RequestInit = {}):
         bag_number: bag,
         city: '',
         notes: '',
-        ai_enabled: 1,
+        ai_enabled: inferredType === 'customer' ? 1 : 0,
+        contact_type: inferredType,
+        classification_source: explicitType ? 'manual' : 'auto',
         created_at: nowStr(),
         updated_at: nowStr(),
       };
       st.customers.push(c);
+    } else if (explicitType || c.classification_source !== 'manual') {
+      reclassifyLocalContact(st, c, inferredType, explicitType ? 'manual' : 'auto');
     }
 
     let importedCount = 0;
@@ -816,23 +904,6 @@ export async function handleDemoRequest(url: string, options: RequestInit = {}):
   }
 
   if (pathname === '/api/whatsapp/simulate' && method === 'POST') {
-    let c = st.customers.find((x) => x.phone === body.phone || x.name === body.name);
-    if (!c) {
-      const bag = nextBagNum(st);
-      c = {
-        id: ++st.nextId,
-        phone: body.phone || `96777000${bag}`,
-        jid: `${body.phone}@s.whatsapp.net`,
-        name: body.name || `زبونة #${bag}`,
-        bag_number: bag,
-        city: '',
-        notes: '',
-        ai_enabled: 1,
-        created_at: nowStr(),
-        updated_at: nowStr(),
-      };
-      st.customers.push(c);
-    }
     const text = String(body.body || '');
     const mime = String(body.media_mime || '');
     const mType =
@@ -845,6 +916,42 @@ export async function handleDemoRequest(url: string, options: RequestInit = {}):
         : mime && !mime.startsWith('image/')
         ? 'document'
         : 'image';
+    const explicitType = ['customer', 'supplier', 'other'].includes(body.contact_type)
+      ? (body.contact_type as ContactType)
+      : null;
+    const preClass = classifyContactFromContent({
+      text,
+      contactName: body.name || '',
+      phone: body.phone || '',
+      mediaType: mType,
+      knownSupplierPhones: getLocalKnownSupplierPhones(st),
+    });
+
+    let c = st.customers.find((x) => (body.phone && x.phone === body.phone) || (body.name && x.name === body.name));
+    if (!c) {
+      const cType = explicitType || preClass.contactType;
+      const bag = cType === 'customer' ? nextBagNum(st) : null;
+      c = {
+        id: ++st.nextId,
+        phone: body.phone || `96777000${bag || st.nextId}`,
+        jid: `${body.phone || st.nextId}@s.whatsapp.net`,
+        name: body.name || (cType === 'supplier' ? `تاجر #${st.nextId}` : cType === 'other' ? `محادثة #${st.nextId}` : `زبونة #${bag}`),
+        bag_number: bag,
+        city: '',
+        notes: '',
+        ai_enabled: cType === 'customer' ? 1 : 0,
+        contact_type: cType,
+        classification_source: explicitType ? 'manual' : 'auto',
+        created_at: nowStr(),
+        updated_at: nowStr(),
+      };
+      st.customers.push(c);
+    } else if (explicitType) {
+      reclassifyLocalContact(st, c, explicitType, 'manual');
+    } else if (c.classification_source !== 'manual' && preClass.contactType !== 'customer') {
+      reclassifyLocalContact(st, c, preClass.contactType, 'auto');
+    }
+
     st.messages.push({
       id: ++st.nextId,
       customer_id: c.id,
@@ -859,6 +966,15 @@ export async function handleDemoRequest(url: string, options: RequestInit = {}):
       is_ai: 0,
       created_at: nowStr(),
     });
+
+    if ((c.contact_type || 'customer') !== 'customer') {
+      saveState(st);
+      return {
+        ok: true,
+        customer: c,
+        outcome: { handled: false, reason: `classified_${c.contact_type}` },
+      };
+    }
 
     let reply = st.settings.bot_greeting;
     const cat = st.catalog.find((item) =>
@@ -929,7 +1045,10 @@ export async function handleDemoRequest(url: string, options: RequestInit = {}):
 
   if (pathname === '/api/customers') {
     if (method === 'POST') {
-      const bag = nextBagNum(st);
+      const cType: ContactType = ['customer', 'supplier', 'other'].includes(body.contact_type)
+        ? body.contact_type
+        : 'customer';
+      const bag = cType === 'customer' ? nextBagNum(st) : null;
       const c: Customer = {
         id: ++st.nextId,
         phone: body.phone,
@@ -938,7 +1057,9 @@ export async function handleDemoRequest(url: string, options: RequestInit = {}):
         bag_number: bag,
         city: body.city || '',
         notes: body.notes || '',
-        ai_enabled: 1,
+        ai_enabled: cType === 'customer' ? 1 : 0,
+        contact_type: cType,
+        classification_source: 'manual',
         created_at: nowStr(),
         updated_at: nowStr(),
       };
@@ -946,7 +1067,13 @@ export async function handleDemoRequest(url: string, options: RequestInit = {}):
       saveState(st);
       return customerSummary(st, c.id);
     }
-    return st.customers.map((c) => customerSummary(st, c.id));
+    const typeFilter = (params.get('type') || 'customer').trim();
+    return st.customers
+      .filter((c) => {
+        if (typeFilter === 'all') return true;
+        return (c.contact_type || 'customer') === typeFilter;
+      })
+      .map((c) => customerSummary(st, c.id));
   }
 
   const custPatch = pathname.match(/^\/api\/customers\/(\d+)$/);
@@ -955,6 +1082,11 @@ export async function handleDemoRequest(url: string, options: RequestInit = {}):
     if (c) {
       if (body.ai_enabled !== undefined) c.ai_enabled = body.ai_enabled ? 1 : 0;
       if (body.name) c.name = body.name;
+      if (body.city !== undefined) c.city = body.city;
+      if (body.notes !== undefined) c.notes = body.notes;
+      if (body.contact_type && ['customer', 'supplier', 'other'].includes(body.contact_type)) {
+        reclassifyLocalContact(st, c, body.contact_type, 'manual');
+      }
       saveState(st);
     }
     return customerSummary(st, Number(custPatch[1]));

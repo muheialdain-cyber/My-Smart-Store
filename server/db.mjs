@@ -141,6 +141,8 @@ function ensureColumn(table, column, definition) {
   }
 }
 
+ensureColumn('customers', 'contact_type', "TEXT DEFAULT 'customer'");
+ensureColumn('customers', 'classification_source', "TEXT DEFAULT 'auto'");
 ensureColumn('messages', 'media_name', "TEXT DEFAULT ''");
 ensureColumn('messages', 'media_mime', "TEXT DEFAULT ''");
 ensureColumn('messages', 'wa_msg_id', "TEXT DEFAULT ''");
@@ -154,6 +156,7 @@ ensureColumn('messages', 'is_history', 'INTEGER DEFAULT 0');
 
 db.exec('CREATE INDEX IF NOT EXISTS idx_messages_wa_msg_id ON messages(wa_msg_id);');
 db.exec('CREATE INDEX IF NOT EXISTS idx_messages_customer_id ON messages(customer_id);');
+db.exec('CREATE INDEX IF NOT EXISTS idx_customers_contact_type ON customers(contact_type);');
 
 export const DEFAULT_SETTINGS = {
   store_name: 'متجري الذكي',
@@ -216,23 +219,44 @@ export function getNextBagNumber() {
   return Number(row?.max_bag || 0) + 1;
 }
 
-export function findOrCreateCustomer({ phone, jid, name }) {
+export function getKnownSupplierPhones() {
+  const catRows = db.prepare("SELECT DISTINCT supplier_phone FROM catalog_items WHERE supplier_phone != ''").all();
+  const custRows = db.prepare("SELECT phone FROM customers WHERE contact_type = 'supplier'").all();
+  return [
+    ...catRows.map((r) => normalizePhone(r.supplier_phone)),
+    ...custRows.map((r) => normalizePhone(r.phone)),
+  ].filter(Boolean);
+}
+
+export function findOrCreateCustomer({ phone, jid, name, contactType = 'customer', classificationSource = 'auto' }) {
   const cleanPhone = normalizePhone(phone || jid);
   let customer = cleanPhone ? db.prepare('SELECT * FROM customers WHERE phone = ?').get(cleanPhone) : null;
   if (!customer && jid) {
     customer = db.prepare('SELECT * FROM customers WHERE jid = ?').get(jid);
   }
+  const cType = ['customer', 'supplier', 'other'].includes(contactType) ? contactType : 'customer';
   if (!customer) {
-    const bagNumber = getNextBagNumber();
-    const displayName = name?.trim() || `زبونة #${bagNumber}`;
+    const bagNumber = cType === 'customer' ? getNextBagNumber() : null;
+    const defaultLabel =
+      cType === 'supplier' ? `تاجر ${cleanPhone || ''}`.trim() : cType === 'other' ? `محادثة ${cleanPhone || ''}`.trim() : `زبونة #${bagNumber}`;
+    const displayName = name?.trim() || defaultLabel;
+    const aiEnabled = cType === 'customer' ? 1 : 0;
     const res = db
-      .prepare('INSERT INTO customers (phone, jid, name, bag_number) VALUES (?, ?, ?, ?)')
-      .run(cleanPhone || String(jid || `c_${Date.now()}`), jid || `${cleanPhone}@s.whatsapp.net`, displayName, bagNumber);
+      .prepare('INSERT INTO customers (phone, jid, name, bag_number, ai_enabled, contact_type, classification_source) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(
+        cleanPhone || String(jid || `c_${Date.now()}`),
+        jid || `${cleanPhone}@s.whatsapp.net`,
+        displayName,
+        bagNumber,
+        aiEnabled,
+        cType,
+        classificationSource
+      );
     customer = db.prepare('SELECT * FROM customers WHERE id = ?').get(res.lastInsertRowid);
   } else {
     const updates = [];
     const params = [];
-    if (name && name.trim() && (customer.name.startsWith('زبونة #') || customer.name === customer.phone)) {
+    if (name && name.trim() && (customer.name.startsWith('زبونة #') || customer.name.startsWith('تاجر ') || customer.name.startsWith('محادثة ') || customer.name === customer.phone)) {
       updates.push('name = ?');
       params.push(name.trim());
     }
@@ -248,6 +272,35 @@ export function findOrCreateCustomer({ phone, jid, name }) {
     }
   }
   return customer;
+}
+
+export function reclassifyContact(customerId, nextType, source = 'manual') {
+  const existing = db.prepare('SELECT * FROM customers WHERE id = ?').get(customerId);
+  if (!existing) return null;
+  if (!['customer', 'supplier', 'other'].includes(nextType)) return existing;
+  if (source === 'auto' && existing.classification_source === 'manual') return existing;
+
+  let bagNumber = existing.bag_number;
+  let aiEnabled = existing.ai_enabled;
+
+  if (nextType === 'customer') {
+    if (!bagNumber) bagNumber = getNextBagNumber();
+    if (source === 'manual') aiEnabled = 1;
+  } else {
+    aiEnabled = 0;
+    const hasOrders = Number(
+      db.prepare("SELECT COUNT(*) AS c FROM order_items WHERE customer_id = ? AND status != 'cancelled'").get(customerId)?.c || 0
+    );
+    if (hasOrders === 0) bagNumber = null;
+  }
+
+  db.prepare(`
+    UPDATE customers
+    SET contact_type = ?, classification_source = ?, bag_number = ?, ai_enabled = ?, updated_at = datetime('now','localtime')
+    WHERE id = ?
+  `).run(nextType, source, bagNumber, aiEnabled, customerId);
+
+  return db.prepare('SELECT * FROM customers WHERE id = ?').get(customerId);
 }
 
 export function findMessageByWaId(waMsgId) {

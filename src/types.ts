@@ -77,6 +77,8 @@ export interface Customer {
   city: string;
   notes: string;
   ai_enabled: number;
+  contact_type?: 'customer' | 'supplier' | 'other';
+  classification_source?: 'auto' | 'manual';
   created_at: string;
   updated_at: string;
   last_message?: string;
@@ -118,6 +120,12 @@ export interface ChatMessage {
 
 export interface ArchiveStats {
   chatsCount: number;
+  typeCounts?: {
+    all: number;
+    customer: number;
+    supplier: number;
+    other: number;
+  };
   totalMessages: number;
   mediaCount: number;
   deletedPreservedCount: number;
@@ -192,6 +200,7 @@ export interface DashboardData {
   };
   stats: {
     customersCount: number;
+    suppliersCount?: number;
     totalPieces: number;
     pendingDrafts: number;
     quotedItems: number;
