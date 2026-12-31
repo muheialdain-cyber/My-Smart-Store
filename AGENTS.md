@@ -6,10 +6,10 @@
 
 ## 1. هوية المشروع والروابط المباشرة
 - **الاسم الرسمي:** **متجري الذكي (`My Smart Store`)** — حزمة أندرويد: `com.mysmartstore.app`
-- **المستودع:** `https://github.com/mohy4793-commits/My-Smart-Store`
-- **الموقع المباشر (GitHub Pages):** `https://mohy4793-commits.github.io/My-Smart-Store/`
-- **تطبيق الأندرويد المباشر (APK):** `https://github.com/mohy4793-commits/My-Smart-Store/releases/latest/download/My-Smart-Store.apk`
-- **نسخة الكمبيوتر المباشرة (Windows EXE):** `https://github.com/mohy4793-commits/My-Smart-Store/releases/latest/download/My-Smart-Store-Windows.exe`
+- **المستودع:** `https://github.com/muheialdain-cyber/My-Smart-Store`
+- **الموقع المباشر (GitHub Pages):** `https://muheialdain-cyber.github.io/My-Smart-Store/`
+- **تطبيق الأندرويد المباشر (APK):** `https://github.com/muheialdain-cyber/My-Smart-Store/releases/latest/download/My-Smart-Store.apk`
+- **نسخة الكمبيوتر المباشرة (Windows EXE):** `https://github.com/muheialdain-cyber/My-Smart-Store/releases/latest/download/My-Smart-Store-Windows.exe`
 - **طبيعة المشروع:** تطبيق ومساعد واتساب الأعمال لإدارة طلبات **شي إن (SHEIN — السعر الأحمر)** وطلبات **التجار المحليين** (أدوات منزلية وتجميل) بالعملتين **الريال السعودي (`SAR` / ر.س)** و**الريال اليمني (`YER` / ر.ي)** مع سلال زبونات بأرقام أكياس ثابتة (`#1`, `#2`...)، عربون ومتبقي، فواتير مصوّرة، مجمّع دفعات وصافي ربح، وماسح فرز بالكاميرا (`html5-qrcode`).
 
 ---

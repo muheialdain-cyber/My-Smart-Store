@@ -4,11 +4,11 @@
 
 ### 🔗 روابط التحميل والتشغيل المباشر
 - **📱 تحميل تطبيق الأندرويد مباشرة (APK — يعمل مستقلاً على الهاتف بمحرك واتساب مدمج):**
-  [تحميل My-Smart-Store.apk](https://github.com/mohy4793-commits/My-Smart-Store/releases/latest/download/My-Smart-Store.apk)
+  [تحميل My-Smart-Store.apk](https://github.com/muheialdain-cyber/My-Smart-Store/releases/latest/download/My-Smart-Store.apk)
 - **💻 تحميل نسخة الكمبيوتر المحمولة (Windows EXE — تشغيل فوري بدون إعدادات):**
-  [تحميل My-Smart-Store-Windows.exe](https://github.com/mohy4793-commits/My-Smart-Store/releases/latest/download/My-Smart-Store-Windows.exe)
+  [تحميل My-Smart-Store-Windows.exe](https://github.com/muheialdain-cyber/My-Smart-Store/releases/latest/download/My-Smart-Store-Windows.exe)
 - **🌐 فتح التطبيق مباشرة في المتصفح:**
-  [افتح متجري الذكي في المتصفح](https://mohy4793-commits.github.io/My-Smart-Store/)
+  [افتح متجري الذكي في المتصفح](https://muheialdain-cyber.github.io/My-Smart-Store/)
 
 ---
 

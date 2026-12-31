@@ -2,9 +2,9 @@ import React from 'react';
 import { X, Smartphone, Monitor, Download, Zap, CheckCircle2 } from 'lucide-react';
 
 export const ANDROID_APK_URL =
-  'https://github.com/mohy4793-commits/My-Smart-Store/releases/latest/download/My-Smart-Store.apk';
+  'https://github.com/muheialdain-cyber/My-Smart-Store/releases/latest/download/My-Smart-Store.apk';
 export const WINDOWS_EXE_URL =
-  'https://github.com/mohy4793-commits/My-Smart-Store/releases/latest/download/My-Smart-Store-Windows.exe';
+  'https://github.com/muheialdain-cyber/My-Smart-Store/releases/latest/download/My-Smart-Store-Windows.exe';
 
 interface Props {
   open: boolean;
