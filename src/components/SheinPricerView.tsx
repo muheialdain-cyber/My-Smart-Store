@@ -228,7 +228,7 @@ export default function SheinPricerView({ onGlobalRefresh }: Props) {
                   )}
                   {aiInsight.needsGeminiKey && (
                     <span className="text-[11px] text-amber-700 font-semibold">
-                      💡 فعّلي مفتاح Gemini في الإعدادات لقراءة الصور والسعر تلقائياً.
+                      💡 فعّلي خدمة القراءة الذكية للصور من الإعدادات لقراءة السعر والتفاصيل تلقائياً.
                     </span>
                   )}
                 </div>

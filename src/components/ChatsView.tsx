@@ -846,7 +846,7 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
                                     </a>
                                   )}
                                   {imageInsights[m.id].needsGeminiKey && (
-                                    <span className="text-amber-700">أضيفي مفتاح Gemini بالإعدادات لقراءة الصور وتفاصيلها</span>
+                                    <span className="text-amber-700">فعّلي القراءة الذكية للصور من الإعدادات لقراءة التفاصيل تلقائياً</span>
                                   )}
                                 </div>
                               </div>
@@ -1086,7 +1086,7 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
                 <div>
                   <label className="block text-xs font-bold text-slate-600 mb-1">اسم جهة الاتصال</label>
                   <input
-                    placeholder="مثلاً: أم سارة أو تاجر التجميل"
+                    placeholder="مثلاً: هند أو تاجر التجميل"
                     value={importName}
                     onChange={(e) => setImportName(e.target.value)}
                     className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"

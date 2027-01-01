@@ -4,9 +4,10 @@
 - Follow every rule in AGENTS.md and docs/PROJECT_CONTEXT.md.
 - Keep all UI in clean Arabic RTL (dir="rtl") with dual currencies (SAR + YER).
 - Strictly forbid personal references (زوجتك, TECNO), seeded demo data (أم سارة, أم عبدالله), or developer jargon (موصى به, Gemini, Webhook, Meta Token, محاكي, onrender) in src/.
-- Keep API parity between server/index.mjs and src/demoStore.ts.
-- Backend uses Node.js 24 ESM + built-in node:sqlite + @google/genai >= 3.8.0 (interactions.create, model: gemini-helium) + Baileys with phone pairing code, auto-clear auth on loggedOut/403, exponential backoff, and human-handoff pause.
-- Android APK uses embedded Go tulir/whatsmeow + github.com/mattn/go-sqlite3 (NEVER modernc.org/sqlite — SIGSYS on Android 14), sets TMPDIR & _temp_store=MEMORY, uses BridgeWebChromeClient, enables useLegacyPackaging = true, bumps versionCode automatically, and NEVER adds BIND_NOTIFICATION_LISTENER_SERVICE (Google Play Protect block).
+- Keep API parity between server/index.mjs and src/demoStore.ts (archive/import, contact classifier, portable JSON+media backup/restore, and image analysis via src/utils/geminiClient.ts).
+- Respect manual contact classification locks (classification_source = 'manual') and suppress bot auto-replies for non-customers (supplier / other).
+- Backend uses Node.js 24 ESM + built-in node:sqlite + @google/genai >= 3.8.0 (interactions.create, model: gemini-helium) + Baileys with syncFullHistory, REVOKE/EDIT archive, LID mapping, and human-handoff pause.
+- Android APK uses embedded Go tulir/whatsmeow + github.com/mattn/go-sqlite3 (NEVER modernc.org/sqlite — SIGSYS on Android 14), keeps archive.db & /wa/media-restore, exports only StartServer & StopServer to gomobile, sets TMPDIR & _temp_store=MEMORY, uses BridgeWebChromeClient, enables useLegacyPackaging = true, and NEVER adds BIND_NOTIFICATION_LISTENER_SERVICE.
 - Never bypass SHEIN CAPTCHA or anti-bot protections.
 - Never commit data/, .env, or chat-samples/*.txt.
-- Always run npm run typecheck, npm run build, and node scripts/test-e2e.mjs before pushing to main.
+- Always run npm run typecheck, npm run build, go test, and node scripts/test-e2e.mjs before pushing to main.

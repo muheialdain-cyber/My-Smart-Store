@@ -877,7 +877,7 @@ export default function SettingsView({ onGlobalRefresh }: Props) {
                 onChange={(e) => setRestoreSettings(e.target.checked)}
                 className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
               />
-              استعادة الإعدادات أيضاً (أسعار الصرف، العمولة، مفتاح Gemini)
+              استعادة الإعدادات أيضاً (أسعار الصرف، العمولة، وإعدادات الذكاء الاصطناعي)
             </label>
 
             <div className="flex flex-wrap items-center gap-2 pt-1">
