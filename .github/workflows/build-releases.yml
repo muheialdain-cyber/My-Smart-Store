@@ -2,6 +2,12 @@ name: Build & Publish Native Apps (Android APK + Windows EXE)
 
 on:
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish GitHub Release (set true ONLY after user approval)"
+        required: false
+        default: "false"
+        type: boolean
   push:
     tags:
       - "v*"
@@ -35,7 +41,7 @@ jobs:
           go-version: "1.26"
           cache: false
 
-      - name: Build native Android WhatsApp engine (waengine.aar via gomobile + whatsmeow)
+      - name: Build native Android WhatsApp engine (waengine.aar via gomobile + pinned whatsmeow)
         env:
           GOTOOLCHAIN: auto
         run: |
@@ -50,43 +56,39 @@ jobs:
           echo "Go version: $(go version)"
           echo "Using ANDROID_HOME=$ANDROID_HOME ANDROID_NDK_HOME=$ANDROID_NDK_HOME"
 
-          go install golang.org/x/mobile/cmd/gomobile@latest
-          go install golang.org/x/mobile/cmd/gobind@latest
+          go install golang.org/x/mobile/cmd/gomobile@v0.0.0-20261210021432-8278c22f72ca
+          go install golang.org/x/mobile/cmd/gobind@v0.0.0-20261210021432-8278c22f72ca
           gomobile init
 
           cd android-engine
-          go get go.mau.fi/whatsmeow@latest github.com/mattn/go-sqlite3@latest
-          go get -tool golang.org/x/mobile/cmd/gobind@latest
-          go mod tidy
-          CGO_ENABLED=1 go test -v -timeout 45s .
+          CGO_ENABLED=1 go test -v -timeout 60s .
           CGO_ENABLED=1 gomobile bind -v -ldflags="-s -w" -target=android/arm64,android/arm,android/amd64 -androidapi 23 -o ../waengine.aar .
           cd ..
           ls -lh waengine.aar
 
       - name: Install dependencies & build web bundle
         run: |
-          npm ci --no-audit --no-fund
+          npm ci --allow-git=all --no-audit --no-fund
           npm run build
 
-      - name: Install Capacitor & create Android project
+      - name: Create & sync Capacitor 7 Android project
         run: |
-          npm install --no-save @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
           npx cap add android
           npx cap sync android
 
-      - name: Configure Android permissions, embedded whatsmeow engine, NotificationListener & icons
+      - name: Configure Android Manifest (remoteMessaging, BootReceiver, Battery Exemption) & native classes
         run: |
-          # Embed compiled waengine.aar inside Android app libs & link in Gradle
           mkdir -p android/app/libs
           cp waengine.aar android/app/libs/waengine.aar
 
-          GRADLE_FILE="android/app/build.gradle" RUN_NUM="${GITHUB_RUN_NUMBER:-10}" node -e '
+          GRADLE_FILE="android/app/build.gradle" RUN_NUM="${GITHUB_RUN_NUMBER:-1}" node -e '
             const fs = require("fs");
             const p = process.env.GRADLE_FILE;
-            const runNum = Number(process.env.RUN_NUM || 10);
+            const runNum = Number(process.env.RUN_NUM || 1);
+            const verCode = 20000 + runNum;
             let g = fs.readFileSync(p, "utf8");
-            g = g.replace(/versionCode\s+\d+/, "versionCode " + runNum);
-            g = g.replace(/versionName\s+"[^"]+"/, "versionName \"1.0." + runNum + "\"");
+            g = g.replace(/versionCode\s+\d+/, "versionCode " + verCode);
+            g = g.replace(/versionName\s+"[^"]+"/, "versionName \"2.0.0\"");
             if (!g.includes("useLegacyPackaging")) {
               g = g.replace(
                 "android {",
@@ -106,32 +108,41 @@ jobs:
             const fs = require("fs");
             const p = process.env.MANIFEST;
             let xml = fs.readFileSync(p, "utf8");
-            if (!xml.includes("android.permission.CAMERA")) {
-              xml = xml.replace(
-                "<application",
-                [
-                  "    <uses-permission android:name=\"android.permission.CAMERA\" />",
-                  "    <uses-permission android:name=\"android.permission.FOREGROUND_SERVICE\" />",
-                  "    <uses-permission android:name=\"android.permission.FOREGROUND_SERVICE_DATA_SYNC\" />",
-                  "    <uses-permission android:name=\"android.permission.POST_NOTIFICATIONS\" />",
-                  "    <uses-feature android:name=\"android.hardware.camera\" android:required=\"false\" />",
-                  "",
-                  "    <queries>",
-                  "        <package android:name=\"com.whatsapp\" />",
-                  "        <package android:name=\"com.whatsapp.w4b\" />",
-                  "        <intent>",
-                  "            <action android:name=\"android.intent.action.VIEW\" />",
-                  "            <data android:scheme=\"https\" />",
-                  "        </intent>",
-                  "        <intent>",
-                  "            <action android:name=\"android.intent.action.VIEW\" />",
-                  "            <data android:scheme=\"whatsapp\" />",
-                  "        </intent>",
-                  "    </queries>",
-                  "",
-                  "    <application"
-                ].join("\n")
+            const perms = [
+              "android.permission.CAMERA",
+              "android.permission.ACCESS_NETWORK_STATE",
+              "android.permission.FOREGROUND_SERVICE",
+              "android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING",
+              "android.permission.POST_NOTIFICATIONS",
+              "android.permission.RECEIVE_BOOT_COMPLETED",
+              "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
+            ];
+            const missingPerms = perms
+              .filter((perm) => !xml.includes(perm))
+              .map((perm) => `    <uses-permission android:name="${perm}" />`);
+            if (!xml.includes("android.hardware.camera")) {
+              missingPerms.push("    <uses-feature android:name=\"android.hardware.camera\" android:required=\"false\" />");
+            }
+            if (!xml.includes("<queries>")) {
+              missingPerms.push(
+                "",
+                "    <queries>",
+                "        <package android:name=\"com.whatsapp\" />",
+                "        <package android:name=\"com.whatsapp.w4b\" />",
+                "        <intent>",
+                "            <action android:name=\"android.intent.action.VIEW\" />",
+                "            <data android:scheme=\"https\" />",
+                "        </intent>",
+                "        <intent>",
+                "            <action android:name=\"android.intent.action.VIEW\" />",
+                "            <data android:scheme=\"whatsapp\" />",
+                "        </intent>",
+                "    </queries>",
+                ""
               );
+            }
+            if (missingPerms.length > 0) {
+              xml = xml.replace("<application", missingPerms.join("\n") + "\n    <application");
             }
             if (!xml.includes("android:usesCleartextTraffic")) {
               xml = xml.replace(
@@ -146,7 +157,17 @@ jobs:
                   "        <service",
                   "            android:name=\".WhatsAppForegroundService\"",
                   "            android:exported=\"false\"",
-                  "            android:foregroundServiceType=\"dataSync\" />",
+                  "            android:foregroundServiceType=\"remoteMessaging\" />",
+                  "        <receiver",
+                  "            android:name=\".BootReceiver\"",
+                  "            android:enabled=\"true\"",
+                  "            android:exported=\"true\">",
+                  "            <intent-filter>",
+                  "                <action android:name=\"android.intent.action.BOOT_COMPLETED\" />",
+                  "                <action android:name=\"android.intent.action.MY_PACKAGE_REPLACED\" />",
+                  "                <action android:name=\"android.intent.action.QUICKBOOT_POWERON\" />",
+                  "            </intent-filter>",
+                  "        </receiver>",
                   "    </application>"
                 ].join("\n")
               );
@@ -154,7 +175,7 @@ jobs:
             fs.writeFileSync(p, xml, "utf8");
           '
 
-          # Use our clean high-res PNG app icon cleanly across all densities
+          # Apply distinctive Official 2.0 app icon across all mipmap densities
           rm -rf android/app/src/main/res/mipmap-anydpi-v26
           for dir in android/app/src/main/res/mipmap-mdpi android/app/src/main/res/mipmap-hdpi android/app/src/main/res/mipmap-xhdpi android/app/src/main/res/mipmap-xxhdpi android/app/src/main/res/mipmap-xxxhdpi; do
             if [ -d "$dir" ]; then
@@ -164,34 +185,42 @@ jobs:
             fi
           done
 
-          # Copy clean native Java classes (NO restricted NotificationListenerService)
+          # Copy native Java classes under com.mysmartstore.official (NO NotificationListenerService)
           JAVA_DIR=$(dirname "$(find android/app/src/main/java -name "MainActivity.java" | head -n 1)")
-          cp android-native/MainActivity.java android-native/NativeWhatsAppPlugin.java android-native/WhatsAppForegroundService.java "$JAVA_DIR/"
+          cp android-native/MainActivity.java \
+             android-native/BootReceiver.java \
+             android-native/NativeWhatsAppPlugin.java \
+             android-native/WhatsAppForegroundService.java \
+             "$JAVA_DIR/"
           ls -la "$JAVA_DIR"
 
-      - name: Generate signing keystore & build signed Release APK
+      - name: Sign & build Release APK (permanent keystore configured in Phase 4)
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          keytool -genkeypair -v \
-            -keystore android/app/release.keystore \
-            -alias mysmartstore \
-            -keyalg RSA -keysize 2048 -validity 10000 \
-            -storepass mystore2026 -keypass mystore2026 \
-            -dname "CN=MySmartStore, OU=Store, O=MySmartStore, L=Sanaa, C=YE"
+          if [ -z "$KEYSTORE_B64" ] || [ -z "$KEYSTORE_PASS" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASS" ]; then
+            echo "::error::Missing permanent Android signing secrets (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD)."
+            exit 1
+          fi
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > android/app/release.keystore
+          chmod 600 android/app/release.keystore
 
           cd android
           chmod +x gradlew
           ./gradlew assembleRelease \
             -Pandroid.injected.signing.store.file="$(pwd)/app/release.keystore" \
-            -Pandroid.injected.signing.store.password=mystore2026 \
-            -Pandroid.injected.signing.key.alias=mysmartstore \
-            -Pandroid.injected.signing.key.password=mystore2026
+            -Pandroid.injected.signing.store.password="$KEYSTORE_PASS" \
+            -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
+            -Pandroid.injected.signing.key.password="$KEY_PASS"
+          rm -f app/release.keystore
 
           APK_PATH=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
-          echo "Built APK: $APK_PATH"
           cp "$APK_PATH" ../My-Smart-Store.apk
           ls -lh ../My-Smart-Store.apk
 
-          # Verify APK signature & manifest strictly with Android SDK build-tools
           BUILD_TOOLS=$(ls -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/build-tools/* | sort -V | tail -n 1)
           "$BUILD_TOOLS/apksigner" verify --verbose ../My-Smart-Store.apk
           "$BUILD_TOOLS/aapt2" dump badging ../My-Smart-Store.apk | head -n 30
@@ -217,13 +246,13 @@ jobs:
 
       - name: Install dependencies & build frontend
         run: |
-          npm ci --no-audit --no-fund
+          npm ci --allow-git=all --no-audit --no-fund
           npm run build
 
       - name: Package standalone Windows EXE with Electron
         shell: pwsh
         run: |
-          npm install --save-dev --no-audit --no-fund electron@39 electron-builder@26
+          npm install --save-dev --no-audit --no-fund electron@39.0.0 electron-builder@26.0.12
           node scripts/prepare-electron-pkg.mjs
           npx electron-builder --win portable --x64 --publish never
           Get-ChildItem release-dist -Filter "*.exe"
@@ -235,7 +264,7 @@ jobs:
           path: release-dist/My-Smart-Store-Windows.exe
 
   verify-apk-on-android-emulator:
-    name: Live Test APK on Real Android 14 Emulator
+    name: Live Test Official 2.0 APK on Android 14 Emulator
     needs: [build-android-apk]
     runs-on: ubuntu-latest
     steps:
@@ -251,7 +280,7 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
 
-      - name: Install APK, Launch App & Verify Live Embedded whatsmeow Engine in Android 14
+      - name: Install APK, Launch com.mysmartstore.official & Verify Protected Engine on Port 18457
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34
@@ -261,33 +290,50 @@ jobs:
           disable-animations: true
           script: |
             set -e
-            echo "=== 1. Installing My-Smart-Store.apk on Android 14 ==="
+            echo "=== 1. Installing Official 2.0 My-Smart-Store.apk on Android 14 ==="
             adb install -r apk-under-test/My-Smart-Store.apk
             adb logcat -c
 
-            echo "=== 2. Launching com.mysmartstore.app/.MainActivity ==="
-            adb shell am start -W -n com.mysmartstore.app/.MainActivity
+            echo "=== 2. Launching com.mysmartstore.official/.MainActivity ==="
+            adb shell am start -W -n com.mysmartstore.official/.MainActivity
             sleep 6
 
             echo "=== 3. Checking App Process Alive ==="
-            adb shell pidof com.mysmartstore.app
+            adb shell pidof com.mysmartstore.official
 
-            echo "=== 4. Testing Live Embedded whatsmeow Engine (127.0.0.1:18456) ==="
-            adb forward tcp:18456 tcp:18456
-            curl -sf http://127.0.0.1:18456/wa/health
-            echo ""
-            curl -sf http://127.0.0.1:18456/wa/status
+            echo "=== 4. Testing Protected Embedded whatsmeow Engine (127.0.0.1:18457) ==="
+            adb root || true
+            sleep 2
+            adb forward tcp:18457 tcp:18457
+            curl -sf http://127.0.0.1:18457/wa/health
             echo ""
 
-            echo "=== 5. Testing Live WhatsApp Server Handshake (/wa/connect) Inside Android 14 ==="
-            curl -sf -X POST -H "Content-Type: application/json" -d '{}' http://127.0.0.1:18456/wa/connect | tee /tmp/wa_connect.json && echo "" && grep -q '"qr_ready"' /tmp/wa_connect.json
-            echo "=== 6. Checking App PID Alive + Zero Crashes + Clean Disconnect ==="
-            adb shell pidof com.mysmartstore.app
-            curl -sf -X POST -H "Content-Type: application/json" -d '{"clearAuth":true}' http://127.0.0.1:18456/wa/disconnect && echo ""
+            UNAUTH_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:18457/wa/status)
+            echo "Unauthenticated /wa/status HTTP code: $UNAUTH_CODE"
+            if [ "$UNAUTH_CODE" != "401" ]; then
+              echo "Expected 401 on unauthenticated engine request, got $UNAUTH_CODE"
+              exit 1
+            fi
+
+            ENGINE_TOKEN=$(adb shell "cat /data/data/com.mysmartstore.official/files/waengine/engine.token" | tr -d '\r\n')
+            if [ -z "$ENGINE_TOKEN" ]; then
+              echo "Failed to read per-run engine.token"
+              exit 1
+            fi
+            curl -sf -H "Authorization: Bearer $ENGINE_TOKEN" http://127.0.0.1:18457/wa/status
+            echo ""
+
+            echo "=== 5. Testing Authenticated WhatsApp Handshake (/wa/connect) Inside Android 14 ==="
+            curl -sf -X POST -H "Authorization: Bearer $ENGINE_TOKEN" -H "Content-Type: application/json" -d '{}' http://127.0.0.1:18457/wa/connect | tee /tmp/wa_connect.json && echo "" && grep -q '"qr_ready"' /tmp/wa_connect.json
+
+            echo "=== 6. Checking App PID Alive + Clean Disconnect ==="
+            adb shell pidof com.mysmartstore.official
+            curl -sf -X POST -H "Authorization: Bearer $ENGINE_TOKEN" -H "Content-Type: application/json" -d '{"clearAuth":true}' http://127.0.0.1:18457/wa/disconnect && echo ""
             echo "=== ALL LIVE ANDROID 14 EMULATOR CHECKS PASSED! ==="
 
   publish-release:
-    name: Publish Direct Download Release
+    name: Publish Official GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.publish_release == 'true'
     needs: [build-android-apk, verify-apk-on-android-emulator, build-windows-exe]
     runs-on: ubuntu-latest
     steps:
@@ -303,18 +349,26 @@ jobs:
           name: windows-exe
           path: release-assets
 
-      - name: List final binaries
-        run: ls -lh release-assets
+      - name: Generate SHA-256 Checksums
+        run: |
+          cd release-assets
+          sha256sum My-Smart-Store.apk My-Smart-Store-Windows.exe > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
-      - name: Publish new Latest GitHub Release
+      - name: Publish Official GitHub Release 2.0.0
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="v1.0.${GITHUB_RUN_NUMBER}"
-          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target main --latest \
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "$TAG" != v* ]]; then
+            TAG="v2.0.0"
+          fi
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --latest \
             release-assets/My-Smart-Store.apk \
             release-assets/My-Smart-Store-Windows.exe \
-            --title "متجري الذكي — الإصدار ${TAG}" \
-            --notes "تحميل وتثبيت مباشر لتطبيق متجري الذكي:
-          - هواتف أندرويد: My-Smart-Store.apk
-          - الكمبيوتر (ويندوز): My-Smart-Store-Windows.exe"
+            release-assets/SHA256SUMS.txt \
+            --title "متجري الذكي — الإصدار الرسمي ${TAG}" \
+            --notes "الإصدار الرسمي لمتجري الذكي (${TAG}):
+          - تطبيق الأندرويد الرسمي: My-Smart-Store.apk (com.mysmartstore.official)
+          - تطبيق الكمبيوتر لويندوز: My-Smart-Store-Windows.exe
+          - ملف بصمات التحقق: SHA256SUMS.txt"

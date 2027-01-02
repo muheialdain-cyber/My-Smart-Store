@@ -4,7 +4,6 @@ import path from 'node:path';
 import pino from 'pino';
 import QRCode from 'qrcode';
 import makeWASocket, {
-  Browsers,
   useMultiFileAuthState,
   DisconnectReason,
   downloadMediaMessage,
@@ -20,6 +19,7 @@ import {
   archiveMessage,
   markMessageRevoked,
   markMessageEdited,
+  updateMessageDeliveryStatus,
   formatLocalDateTime,
   getKnownSupplierPhones,
   reclassifyContact,
@@ -88,7 +88,11 @@ function toTimestampMs(rawTs) {
 class WhatsAppManager {
   constructor() {
     this.sock = null;
-    this.status = 'disconnected'; // disconnected | connecting | qr_ready | pairing_code_ready | connected
+    // disconnected | connecting | reconnecting | qr_ready | pairing_code_ready | connected | needs_relink | banned_temp | outdated
+    this.status = 'disconnected';
+    this.isConnecting = false;
+    this.reconnectTimer = null;
+    this.pairingTimer = null;
     this.qrDataUrl = '';
     this.pairingCode = '';
     this.pairingPhone = '';
@@ -99,6 +103,75 @@ class WhatsAppManager {
     this.recentBotMsgIds = new Set();
     this.lidToPnMap = new Map();
     this.contactNamesMap = new Map();
+    this._socketFactory = null;
+
+    // P1-E4: Polite auto-reply rate limiter (min spacing + per-minute ceiling)
+    this.autoReplyTimestamps = [];
+    this.lastAutoReplyAt = 0;
+  }
+
+  setSocketFactoryForTest(fn) {
+    this._socketFactory = typeof fn === 'function' ? fn : null;
+  }
+
+  clearReconnectTimer() {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  clearPairingTimer() {
+    if (this.pairingTimer) {
+      clearTimeout(this.pairingTimer);
+      this.pairingTimer = null;
+    }
+  }
+
+  scheduleReconnect(delayMs) {
+    this.clearReconnectTimer();
+    const wait = Math.max(150, Number(delayMs || 1000));
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (!this.shouldReconnect || this.status === 'connected') return;
+      this.connect({ isAutoReconnect: true }).catch((err) => {
+        console.warn('[WhatsApp] Auto-reconnect attempt failed:', err?.message || err);
+        if (this.shouldReconnect) {
+          const nextDelay = Math.min(30000, 1000 * 2 ** Math.min(this.reconnectAttempts++, 5));
+          this.status = 'reconnecting';
+          this.scheduleReconnect(nextDelay);
+        }
+      });
+    }, wait);
+  }
+
+  hasSavedSession() {
+    try {
+      const credsPath = path.join(WA_AUTH_DIR, 'creds.json');
+      if (!fs.existsSync(credsPath)) return false;
+      const raw = fs.readFileSync(credsPath, 'utf8');
+      if (!raw.trim()) return false;
+      const parsed = JSON.parse(raw);
+      return Boolean(parsed?.registered || parsed?.me?.id);
+    } catch {
+      return false;
+    }
+  }
+
+  async autoResumeIfSessionExists() {
+    if (process.env.WASITA_NO_AUTO_WA === '1') return false;
+    if (!this.hasSavedSession()) return false;
+    if (this.status === 'connected' || this.isConnecting) return true;
+    try {
+      await this.connect({ isAutoReconnect: true });
+      return true;
+    } catch (err) {
+      console.warn('[WhatsApp] Initial session resume deferred, will retry:', err?.message || err);
+      this.shouldReconnect = true;
+      this.status = 'reconnecting';
+      this.scheduleReconnect(3000);
+      return false;
+    }
   }
 
   getLanUrls() {
@@ -124,6 +197,7 @@ class WhatsAppManager {
     return {
       provider: settings.whatsapp_provider || 'baileys',
       status: this.status,
+      hasSession: this.hasSavedSession(),
       qrDataUrl: this.qrDataUrl,
       pairingCode: this.pairingCode,
       phoneInfo: this.phoneInfo,
@@ -136,10 +210,10 @@ class WhatsAppManager {
   cacheContacts(contacts = []) {
     for (const c of contacts || []) {
       const id = c?.id || '';
-      const lid = c?.lid || '';
+      const lid = c?.lid || (id.endsWith('@lid') ? id : '');
       const pn = c?.phoneNumber || (!id.endsWith('@lid') ? id : '');
       const name = c?.name || c?.notify || c?.verifiedName || '';
-      if (lid && pn) {
+      if (lid && pn && !pn.endsWith('@lid')) {
         this.lidToPnMap.set(lid, pn);
       }
       if (name) {
@@ -151,87 +225,173 @@ class WhatsAppManager {
   }
 
   resolveContactIdentity(remoteJid, key = {}, fallbackName = '') {
-    let jid = remoteJid || '';
-    if (jid.endsWith('@lid')) {
-      const mapped = key?.senderPn || this.lidToPnMap.get(jid);
-      if (mapped) {
-        jid = mapped.includes('@') ? mapped : `${normalizePhone(mapped)}@s.whatsapp.net`;
+    const rawJid = String(remoteJid || '').trim();
+    let effectiveJid = rawJid;
+    let phone = '';
+
+    if (rawJid.endsWith('@lid')) {
+      const mapped =
+        key?.senderPn ||
+        key?.participantPn ||
+        (key?.senderAlt && !String(key.senderAlt).endsWith('@lid') ? key.senderAlt : '') ||
+        this.lidToPnMap.get(rawJid) ||
+        '';
+      const cleanMapped = normalizePhone(mapped);
+      if (cleanMapped) {
+        phone = cleanMapped;
+        effectiveJid = `${cleanMapped}@s.whatsapp.net`;
+        this.lidToPnMap.set(rawJid, effectiveJid);
+      } else {
+        // P1-C5: Never display or save @lid digits as a phone number!
+        phone = '';
+        effectiveJid = rawJid;
+      }
+    } else {
+      phone = normalizePhone(rawJid);
+      if (phone && !effectiveJid.includes('@')) {
+        effectiveJid = `${phone}@s.whatsapp.net`;
       }
     }
-    const phone = normalizePhone(jid) || normalizePhone(remoteJid);
+
     const name =
       (fallbackName && fallbackName.trim()) ||
-      this.contactNamesMap.get(jid) ||
-      this.contactNamesMap.get(remoteJid) ||
+      this.contactNamesMap.get(effectiveJid) ||
+      this.contactNamesMap.get(rawJid) ||
       '';
-    return { phone, jid, name };
+    return { phone, jid: effectiveJid, name };
   }
 
-  async connect({ pairingPhone = '' } = {}) {
+  async reconnect() {
+    this.clearReconnectTimer();
+    this.clearPairingTimer();
+    if (this.status === 'connected' && this.sock) {
+      return this.getStatus();
+    }
+    if (this.sock) {
+      const old = this.sock;
+      this.sock = null;
+      try {
+        old.end(undefined);
+      } catch {
+        // ignore
+      }
+    }
+    this.isConnecting = false;
+    this.reconnectAttempts = 0;
+    this.shouldReconnect = true;
+    return this.connect({ isAutoReconnect: true });
+  }
+
+  async connect({ pairingPhone = '', replaceSession = false, isAutoReconnect = false } = {}) {
     const cleanPairingPhone = normalizePhone(pairingPhone);
-    if (cleanPairingPhone && this.status !== 'connected') {
+    const savedSessionExists = this.hasSavedSession();
+
+    // P1-C4: Never wipe a saved session unless replaceSession is explicitly confirmed by the user!
+    if (savedSessionExists && !replaceSession && cleanPairingPhone) {
+      const err = new Error('توجد جلسة واتساب محفوظة بالفعل. استخدم «إعادة الاتصال» لاستعادة الجلسة، أو اختر «تغيير الرقم» بعد التأكيد.');
+      err.statusCode = 409;
+      throw err;
+    }
+
+    if (replaceSession) {
       await this.disconnect(true);
-    } else if (this.status === 'connecting' || this.status === 'connected') {
+    } else if (this.status === 'connected' && this.sock) {
+      return this.getStatus();
+    } else if (this.isConnecting) {
       return this.getStatus();
     }
 
+    this.clearReconnectTimer();
+    this.clearPairingTimer();
+
+    if (this.sock) {
+      const stale = this.sock;
+      this.sock = null;
+      try {
+        stale.end(undefined);
+      } catch {
+        // ignore
+      }
+    }
+
+    this.isConnecting = true;
     this.shouldReconnect = true;
-    this.status = 'connecting';
+    this.status = isAutoReconnect && savedSessionExists ? 'reconnecting' : 'connecting';
     this.lastError = '';
     this.qrDataUrl = '';
     this.pairingCode = '';
     this.pairingPhone = cleanPairingPhone;
 
     try {
-      const { state, saveCreds } = await useMultiFileAuthState(WA_AUTH_DIR);
-      let version;
-      try {
-        const latest = await fetchLatestBaileysVersion();
-        version = latest.version;
-      } catch {
-        version = [2, 3000, 1015901307];
+      let sock;
+      if (this._socketFactory) {
+        sock = await this._socketFactory({ pairingPhone: cleanPairingPhone });
+      } else {
+        const { state, saveCreds } = await useMultiFileAuthState(WA_AUTH_DIR);
+        let version;
+        try {
+          const latest = await fetchLatestBaileysVersion();
+          version = latest.version;
+        } catch {
+          version = [2, 3000, 1015901307];
+        }
+
+        sock = makeWASocket({
+          version,
+          auth: state,
+          logger,
+          printQRInTerminal: false,
+          browser: cleanPairingPhone ? ['Ubuntu', 'Chrome', '20.0.0'] : ['My Smart Store', 'Chrome', '131.0.0'],
+          syncFullHistory: true,
+        });
+
+        sock.ev.on('creds.update', () => {
+          if (this.sock !== sock) return;
+          saveCreds();
+        });
       }
 
-      const sock = makeWASocket({
-        version,
-        auth: state,
-        logger,
-        printQRInTerminal: false,
-        browser: cleanPairingPhone ? ['Ubuntu', 'Chrome', '20.0.0'] : ['My Smart Store', 'Chrome', '131.0.0'],
-        syncFullHistory: true,
-      });
-
       this.sock = sock;
+      this.isConnecting = false;
       let pairingRequested = false;
 
-      sock.ev.on('creds.update', saveCreds);
-
-      sock.ev.on('contacts.upsert', (contacts) => this.cacheContacts(contacts));
-      sock.ev.on('contacts.update', (contacts) => this.cacheContacts(contacts));
+      sock.ev.on('contacts.upsert', (contacts) => {
+        if (this.sock !== sock) return;
+        this.cacheContacts(contacts);
+      });
+      sock.ev.on('contacts.update', (contacts) => {
+        if (this.sock !== sock) return;
+        this.cacheContacts(contacts);
+      });
       sock.ev.on('chats.phoneNumberShare', ({ lid, jid }) => {
+        if (this.sock !== sock) return;
         if (lid && jid) this.lidToPnMap.set(lid, jid);
       });
 
       sock.ev.on('connection.update', async (update) => {
-        const { connection, lastDisconnect, qr } = update;
+        // P1-C2: Strictly ignore events from any older/stale socket
+        if (this.sock !== sock) return;
 
-        // If linking via 8-character Phone Pairing Code (ideal for linking on the SAME phone!)
-        if (cleanPairingPhone && !sock.authState.creds.registered && !pairingRequested && (qr || connection === 'connecting')) {
+        const { connection, lastDisconnect, qr } = update || {};
+
+        if (cleanPairingPhone && !sock.authState?.creds?.registered && !pairingRequested && (qr || connection === 'connecting')) {
           pairingRequested = true;
-          setTimeout(async () => {
+          this.clearPairingTimer();
+          this.pairingTimer = setTimeout(async () => {
             try {
               if (!this.sock || this.sock !== sock) return;
               const rawCode = await sock.requestPairingCode(cleanPairingPhone);
+              if (this.sock !== sock) return;
               const formatted = rawCode ? (rawCode.match(/.{1,4}/g)?.join('-') || rawCode) : '';
               this.pairingCode = formatted;
               this.qrDataUrl = '';
               this.status = 'pairing_code_ready';
-              console.log('[WhatsApp] Pairing code generated for phone:', cleanPairingPhone);
             } catch (e) {
+              if (this.sock !== sock) return;
               this.lastError = `تعذر إصدار كود الربط: ${e.message}`;
               this.status = 'disconnected';
             }
-          }, 3000);
+          }, 2500);
           return;
         }
 
@@ -244,8 +404,11 @@ class WhatsAppManager {
             this.lastError = e.message;
           }
         }
+
         if (connection === 'open') {
+          this.clearReconnectTimer();
           this.status = 'connected';
+          this.isConnecting = false;
           this.reconnectAttempts = 0;
           this.qrDataUrl = '';
           this.pairingCode = '';
@@ -257,33 +420,53 @@ class WhatsAppManager {
           console.log('[WhatsApp] Connected as:', this.phoneInfo.id);
         } else if (connection === 'close') {
           const code = lastDisconnect?.error?.output?.statusCode;
-          const loggedOut = code === DisconnectReason.loggedOut || code === 403;
+          const isLoggedOut = code === DisconnectReason.loggedOut || code === 401;
+          const isForbiddenOrBan = code === 403;
+          const isReplaced = code === DisconnectReason.connectionReplaced || code === 440;
+          const isOutdated = code === 405;
+
           this.sock = null;
+          this.isConnecting = false;
           this.qrDataUrl = '';
-          if (loggedOut) {
-            this.status = 'disconnected';
+          this.clearPairingTimer();
+
+          if (isLoggedOut) {
+            this.clearReconnectTimer();
+            this.status = 'needs_relink';
             this.shouldReconnect = false;
             this.reconnectAttempts = 0;
             this.phoneInfo = null;
             this.pairingCode = '';
-            // Auto-clear expired/logged-out auth files so the next QR or pairing-code attempt works immediately
             try {
               fs.rmSync(WA_AUTH_DIR, { recursive: true, force: true });
               fs.mkdirSync(WA_AUTH_DIR, { recursive: true });
             } catch {
               // ignore
             }
-            this.lastError =
-              code === 403
-                ? 'تم رفض الجلسة من واتساب (403). يرجى تغيير الرقم أو إعادة الربط بعد قليل.'
-                : 'تم تسجيل الخروج من واتساب. يرجى إعادة الربط مجدداً.';
+            this.lastError = 'تم إلغاء ربط الجهاز من واتساب. يرجى إعادة الربط مجدداً.';
+          } else if (isForbiddenOrBan) {
+            this.clearReconnectTimer();
+            this.status = 'banned_temp';
+            this.shouldReconnect = false;
+            this.lastError = 'تم إيقاف الجلسة مؤقتاً من واتساب. انتظر قليلاً ثم جرّب إعادة الاتصال.';
+          } else if (isOutdated) {
+            this.clearReconnectTimer();
+            this.status = 'outdated';
+            this.shouldReconnect = false;
+            this.lastError = 'بروتوكول الاتصال قديم ويحتاج تحديث التطبيق.';
+          } else if (isReplaced) {
+            this.clearReconnectTimer();
+            this.status = 'disconnected';
+            this.shouldReconnect = false;
+            this.lastError = 'تم فتح نفس الجلسة من جهاز آخر. اضغط «إعادة الاتصال» للمتابعة هنا.';
           } else if (this.shouldReconnect) {
-            this.status = 'connecting';
+            // P1-C1: Set status='reconnecting' and schedule via single cancellable timer (handles 515 immediately!)
+            this.status = 'reconnecting';
             const delayMs =
               code === 515 || code === DisconnectReason.restartRequired
-                ? 500
+                ? 450
                 : Math.min(30000, 1000 * 2 ** Math.min(this.reconnectAttempts++, 5));
-            setTimeout(() => this.connect({ pairingPhone: '' }), delayMs);
+            this.scheduleReconnect(delayMs);
           } else {
             this.status = 'disconnected';
           }
@@ -291,8 +474,9 @@ class WhatsAppManager {
       });
 
       sock.ev.on('messages.upsert', async ({ messages, type }) => {
+        if (this.sock !== sock) return;
         const isLive = type === 'notify';
-        for (const msg of messages) {
+        for (const msg of messages || []) {
           try {
             await this.handleIncomingBaileysMessage(msg, { isLive });
           } catch (err) {
@@ -302,6 +486,7 @@ class WhatsAppManager {
       });
 
       sock.ev.on('messages.update', (updates) => {
+        if (this.sock !== sock) return;
         for (const u of updates || []) {
           try {
             const msgId = u?.key?.id;
@@ -312,6 +497,34 @@ class WhatsAppManager {
               const edited = extractTextOnly(u.update.message);
               if (edited) markMessageEdited(msgId, edited);
             }
+            // P1-E2: Track real WhatsApp delivery & read receipts
+            const receiptCode = u.update?.status;
+            if (typeof receiptCode === 'number') {
+              if (receiptCode === 3) {
+                updateMessageDeliveryStatus(msgId, 'delivered');
+              } else if (receiptCode >= 4) {
+                updateMessageDeliveryStatus(msgId, 'read');
+              } else if (receiptCode === 0) {
+                updateMessageDeliveryStatus(msgId, 'failed', 'تعذر تسليم الرسالة من خادم واتساب');
+              }
+            }
+          } catch {
+            // ignore
+          }
+        }
+      });
+
+      sock.ev.on('message-receipt.update', (receipts) => {
+        if (this.sock !== sock) return;
+        for (const r of receipts || []) {
+          try {
+            const msgId = r?.key?.id;
+            if (!msgId) continue;
+            if (r?.receipt?.readTimestamp || r?.receipt?.playedTimestamp) {
+              updateMessageDeliveryStatus(msgId, 'read');
+            } else if (r?.receipt?.receiptTimestamp) {
+              updateMessageDeliveryStatus(msgId, 'delivered');
+            }
           } catch {
             // ignore
           }
@@ -319,6 +532,7 @@ class WhatsAppManager {
       });
 
       sock.ev.on('messages.delete', (del) => {
+        if (this.sock !== sock) return;
         if (del && 'keys' in del && Array.isArray(del.keys)) {
           for (const k of del.keys) {
             if (k?.id) markMessageRevoked(k.id);
@@ -327,6 +541,7 @@ class WhatsAppManager {
       });
 
       sock.ev.on('messaging-history.set', async ({ contacts, chats, messages }) => {
+        if (this.sock !== sock) return;
         try {
           this.cacheContacts(contacts);
           for (const ch of chats || []) {
@@ -339,6 +554,7 @@ class WhatsAppManager {
           let mediaDownloaded = 0;
           const sevenDaysAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
           for (const msg of sorted) {
+            if (this.sock !== sock) return;
             const tsMs = toTimestampMs(msg.messageTimestamp);
             const allowMedia = mediaDownloaded < 20 && tsMs >= sevenDaysAgo;
             try {
@@ -358,21 +574,23 @@ class WhatsAppManager {
         }
       });
 
-      // Wait briefly so the HTTP response immediately includes the 8-char pairing code or QR image
-      if (cleanPairingPhone) {
-        const deadline = Date.now() + 14000;
-        while (Date.now() < deadline && !this.pairingCode && !this.lastError && this.status !== 'connected') {
-          await new Promise((r) => setTimeout(r, 350));
-        }
-      } else {
-        const deadline = Date.now() + 8000;
-        while (Date.now() < deadline && !this.qrDataUrl && !this.lastError && this.status !== 'connected') {
-          await new Promise((r) => setTimeout(r, 300));
+      if (!this._socketFactory && !isAutoReconnect) {
+        if (cleanPairingPhone) {
+          const deadline = Date.now() + 14000;
+          while (Date.now() < deadline && !this.pairingCode && !this.lastError && this.status !== 'connected') {
+            await new Promise((r) => setTimeout(r, 350));
+          }
+        } else if (!savedSessionExists) {
+          const deadline = Date.now() + 8000;
+          while (Date.now() < deadline && !this.qrDataUrl && !this.lastError && this.status !== 'connected') {
+            await new Promise((r) => setTimeout(r, 300));
+          }
         }
       }
 
       return this.getStatus();
     } catch (err) {
+      this.isConnecting = false;
       this.status = 'disconnected';
       this.lastError = err.message;
       throw err;
@@ -381,20 +599,25 @@ class WhatsAppManager {
 
   async disconnect(clearAuth = false) {
     this.shouldReconnect = false;
+    this.isConnecting = false;
+    this.clearReconnectTimer();
+    this.clearPairingTimer();
+    const current = this.sock;
+    this.sock = null;
     try {
-      if (this.sock) {
-        if (clearAuth) await this.sock.logout().catch(() => {});
-        this.sock.end(undefined);
+      if (current) {
+        if (clearAuth) await current.logout().catch(() => {});
+        current.end(undefined);
       }
     } catch {
       // ignore
     }
-    this.sock = null;
     this.status = 'disconnected';
     this.qrDataUrl = '';
     this.pairingCode = '';
     this.pairingPhone = '';
     this.phoneInfo = null;
+    this.lastError = '';
     if (clearAuth) {
       try {
         fs.rmSync(WA_AUTH_DIR, { recursive: true, force: true });
@@ -448,7 +671,6 @@ class WhatsAppManager {
       return null;
     }
 
-    // Handle protocol messages (remote Delete for Everyone / Message Edit) BEFORE skipping anything
     const protoMsg = msg.message.protocolMessage || msg.message.editedMessage?.message?.protocolMessage;
     if (protoMsg) {
       const targetId = protoMsg.key?.id;
@@ -565,7 +787,6 @@ class WhatsAppManager {
         isHistory: isHistory ? 1 : 0,
       });
       if (inserted && isLive) {
-        // Human handoff detection: pause AI for this chat when store owner replies directly from phone
         db.prepare("UPDATE customers SET ai_enabled = 0, updated_at = datetime('now','localtime') WHERE id = ?").run(customer.id);
       }
       return { archived: inserted, direction: 'out', downloadedMedia };
@@ -605,6 +826,21 @@ class WhatsAppManager {
     return { ...res, downloadedMedia };
   }
 
+  checkAndAcquireAutoReplySlot() {
+    const now = Date.now();
+    this.autoReplyTimestamps = this.autoReplyTimestamps.filter((t) => now - t < 60_000);
+    // Max 18 auto-replies per minute to protect store number cleanly without tricks
+    if (this.autoReplyTimestamps.length >= 18) {
+      return { allowed: false, waitMs: 0 };
+    }
+    const minGapMs = this._socketFactory ? 50 : 1200;
+    const elapsed = now - this.lastAutoReplyAt;
+    const waitMs = elapsed < minGapMs ? minGapMs - elapsed : 0;
+    this.lastAutoReplyAt = now + waitMs;
+    this.autoReplyTimestamps.push(this.lastAutoReplyAt);
+    return { allowed: true, waitMs };
+  }
+
   async ingestCustomerMessage({
     customer,
     body,
@@ -615,7 +851,6 @@ class WhatsAppManager {
     waMsgId = '',
     waTimestamp = 0,
   }) {
-    // 1. Archive incoming message (deduplicated by wa_msg_id)
     const { inserted } = archiveMessage({
       customerId: customer.id,
       direction: 'in',
@@ -637,7 +872,6 @@ class WhatsAppManager {
 
     db.prepare("UPDATE customers SET updated_at = datetime('now','localtime') WHERE id = ?").run(customer.id);
 
-    // Ensure heuristic contact classification runs even when bot is in manual mode
     if (customer.classification_source !== 'manual') {
       const heuristic = classifyContactFromContent({
         text: body,
@@ -651,7 +885,6 @@ class WhatsAppManager {
       }
     }
 
-    // Never send customer bot replies to suppliers or personal/other chats
     if (customer.contact_type && customer.contact_type !== 'customer') {
       return { handled: false, reason: `classified_${customer.contact_type}`, contact_type: customer.contact_type };
     }
@@ -659,12 +892,10 @@ class WhatsAppManager {
     const settings = getSettings();
     const botMode = settings.bot_mode || 'approve';
 
-    // Respect global manual pause or per-customer AI handoff
     if (botMode === 'manual' || !customer.ai_enabled) {
       return { handled: false, reason: 'manual_mode' };
     }
 
-    // 2. Run AI analysis & pricing engine
     const result = await processCustomerMessage({ customer, body, mediaUrl, mediaType });
     if (result?.skipReply) {
       return {
@@ -674,35 +905,51 @@ class WhatsAppManager {
       };
     }
 
-    // 3. Decide: auto-send vs save as approval draft
     const shouldAutoSend = botMode === 'auto' && !result.analysis?.needs_red_price;
-
     if (shouldAutoSend) {
-      const sendRes = await this.sendMessage(customer, result.replyText, {
-        isAi: true,
-        analysisJson: JSON.stringify(result.analysis || {}),
-      });
-      return { handled: true, mode: 'auto', result, message: sendRes.message };
-    } else {
-      const { message: draftMsg } = archiveMessage({
-        customerId: customer.id,
-        direction: 'out',
-        body: result.replyText,
-        mediaType: 'text',
-        aiAnalysisJson: JSON.stringify(result.analysis || {}),
-        status: 'draft',
-        isAi: 1,
-        waTimestamp: Date.now(),
-      });
-      return { handled: true, mode: 'draft', result, message: draftMsg };
+      const rateSlot = this.checkAndAcquireAutoReplySlot();
+      if (rateSlot.allowed) {
+        if (rateSlot.waitMs > 0) {
+          await new Promise((r) => setTimeout(r, rateSlot.waitMs));
+        }
+        const sendRes = await this.sendMessage(customer, result.replyText, {
+          isAi: true,
+          analysisJson: JSON.stringify(result.analysis || {}),
+        });
+        return { handled: true, mode: 'auto', result, message: sendRes.message, delivery: sendRes.delivery };
+      }
     }
+
+    const { message: draftMsg } = archiveMessage({
+      customerId: customer.id,
+      direction: 'out',
+      body: result.replyText,
+      mediaType: 'text',
+      aiAnalysisJson: JSON.stringify(result.analysis || {}),
+      status: 'draft',
+      isAi: 1,
+      waTimestamp: Date.now(),
+    });
+    return { handled: true, mode: 'draft', result, message: draftMsg };
   }
 
-  async sendTextToWhatsApp(customer, text) {
+  resolveOutboundJid(customer) {
+    if (customer?.jid && String(customer.jid).includes('@')) {
+      return String(customer.jid);
+    }
+    const clean = normalizePhone(customer?.phone || '');
+    return clean ? `${clean}@s.whatsapp.net` : '';
+  }
+
+  async sendPayloadToWhatsApp(customer, { text = '', imageBuffer = null, imageMime = 'image/png' } = {}) {
     const settings = getSettings();
+    const cleanPhone = normalizePhone(customer?.phone || '');
 
     // Option A: Official Meta Cloud API
     if (settings.whatsapp_provider === 'cloud_api' && settings.whatsapp_cloud_token && settings.whatsapp_cloud_phone_id) {
+      if (!cleanPhone) {
+        return { delivered: false, channel: 'cloud_api', error: 'لا يتوفر رقم هاتف صالح لهذه المحادثة', waMsgId: '' };
+      }
       const res = await fetch(
         `https://graph.facebook.com/v21.0/${settings.whatsapp_cloud_phone_id}/messages`,
         {
@@ -713,7 +960,7 @@ class WhatsAppManager {
           },
           body: JSON.stringify({
             messaging_product: 'whatsapp',
-            to: normalizePhone(customer.phone),
+            to: cleanPhone,
             type: 'text',
             text: { body: text },
           }),
@@ -721,7 +968,7 @@ class WhatsAppManager {
       );
       if (!res.ok) {
         const errBody = await res.text();
-        throw new Error(`Meta Cloud API error: ${errBody}`);
+        throw new Error(`خطأ من واجهة واتساب السحابية: ${errBody}`);
       }
       const resJson = await res.json().catch(() => ({}));
       return { delivered: true, channel: 'cloud_api', waMsgId: resJson?.messages?.[0]?.id || '' };
@@ -729,10 +976,14 @@ class WhatsAppManager {
 
     // Option B: Direct Baileys socket
     if (this.sock && this.status === 'connected') {
-      const jid = customer.jid || `${normalizePhone(customer.phone)}@s.whatsapp.net`;
-      await this.sock.sendPresenceUpdate('composing', jid).catch(() => {});
-      await new Promise((r) => setTimeout(r, 900));
-      const sent = await this.sock.sendMessage(jid, { text });
+      const jid = this.resolveOutboundJid(customer);
+      if (!jid) {
+        return { delivered: false, channel: 'baileys', error: 'لا يتوفر رقم أو معرّف محادثة للإرسال', waMsgId: '' };
+      }
+      const payload = imageBuffer
+        ? { image: imageBuffer, mimetype: imageMime || 'image/png', caption: text || '' }
+        : { text };
+      const sent = await this.sock.sendMessage(jid, payload);
       const waMsgId = sent?.key?.id || '';
       if (waMsgId) {
         this.recentBotMsgIds.add(waMsgId);
@@ -741,55 +992,145 @@ class WhatsAppManager {
           if (first) this.recentBotMsgIds.delete(first);
         }
       }
-      await this.sock.sendPresenceUpdate('paused', jid).catch(() => {});
       return { delivered: true, channel: 'baileys', waMsgId };
     }
 
-    // Local / Offline mode (recorded in app chat even when WhatsApp is not paired yet)
-    return { delivered: false, channel: 'local_only', waMsgId: '' };
+    return {
+      delivered: false,
+      channel: 'offline',
+      error: 'واتساب غير متصل حالياً — تحقق من حالة الربط ثم أعد الإرسال',
+      waMsgId: '',
+    };
   }
 
-  async sendMessage(customer, text, { isAi = false, analysisJson = '' } = {}) {
-    let delivery = { delivered: false, channel: 'local_only', waMsgId: '' };
-    try {
-      delivery = await this.sendTextToWhatsApp(customer, text);
-    } catch (err) {
-      console.error('[WhatsApp] Send failed:', err.message);
-      delivery = { delivered: false, channel: 'error', error: err.message, waMsgId: '' };
+  async sendMessage(
+    customer,
+    text,
+    { isAi = false, analysisJson = '', manualLaunch = false, imageBuffer = null, imageMime = 'image/png', mediaUrl = '' } = {}
+  ) {
+    if (manualLaunch) {
+      const { message: manualMsg } = archiveMessage({
+        customerId: customer.id,
+        direction: 'out',
+        body: text,
+        mediaUrl,
+        mediaType: mediaUrl || imageBuffer ? 'image' : 'text',
+        aiAnalysisJson: analysisJson,
+        waMsgId: '',
+        waTimestamp: Date.now(),
+        status: 'manual_pending',
+        isAi: isAi ? 1 : 0,
+        createdAt: formatLocalDateTime(Date.now()),
+      });
+      return {
+        message: manualMsg,
+        delivery: { delivered: false, channel: 'manual_pending', waMsgId: '' },
+      };
     }
 
-    const { message: saved } = archiveMessage({
+    // P1-E1 & P1-E2: Start as 'pending', then set 'sent' ONLY if delivered===true, otherwise 'failed'
+    const { message: pendingRow } = archiveMessage({
       customerId: customer.id,
       direction: 'out',
       body: text,
-      mediaType: 'text',
+      mediaUrl,
+      mediaType: mediaUrl || imageBuffer ? 'image' : 'text',
       aiAnalysisJson: analysisJson,
-      waMsgId: delivery.waMsgId || '',
+      waMsgId: '',
       waTimestamp: Date.now(),
-      status: 'sent',
+      status: 'pending',
       isAi: isAi ? 1 : 0,
       createdAt: formatLocalDateTime(Date.now()),
     });
 
-    db.prepare("UPDATE customers SET updated_at = datetime('now','localtime') WHERE id = ?").run(customer.id);
-    return { message: saved, delivery };
-  }
-
-  async approveDraft(messageId, editedBody = null) {
-    const msg = db.prepare('SELECT * FROM messages WHERE id = ?').get(messageId);
-    if (!msg) throw new Error('المسودة غير موجودة');
-    const customer = db.prepare('SELECT * FROM customers WHERE id = ?').get(msg.customer_id);
-    const finalText = editedBody !== null && editedBody !== undefined ? editedBody : msg.body;
-
-    let delivery = { delivered: false, channel: 'local_only', waMsgId: '' };
+    let delivery = { delivered: false, channel: 'offline', error: '', waMsgId: '' };
     try {
-      delivery = await this.sendTextToWhatsApp(customer, finalText);
+      delivery = await this.sendPayloadToWhatsApp(customer, { text, imageBuffer, imageMime });
     } catch (err) {
       delivery = { delivered: false, channel: 'error', error: err.message, waMsgId: '' };
     }
 
-    db.prepare("UPDATE messages SET body = ?, status = 'sent', wa_msg_id = COALESCE(NULLIF(?, ''), wa_msg_id) WHERE id = ?")
-      .run(finalText, delivery.waMsgId || '', messageId);
+    const finalStatus = delivery.delivered ? 'sent' : 'failed';
+    const sendError = delivery.delivered ? '' : (delivery.error || 'فشل الإرسال لعدم اتصال واتساب');
+    db.prepare('UPDATE messages SET status = ?, wa_msg_id = ?, send_error = ? WHERE id = ?').run(
+      finalStatus,
+      delivery.waMsgId || '',
+      sendError,
+      pendingRow.id
+    );
+    db.prepare("UPDATE customers SET updated_at = datetime('now','localtime') WHERE id = ?").run(customer.id);
+    const saved = db.prepare('SELECT * FROM messages WHERE id = ?').get(pendingRow.id);
+    return { message: saved, delivery };
+  }
+
+  async approveDraft(messageId, editedBody = null, { manualLaunch = false } = {}) {
+    const msg = db.prepare('SELECT * FROM messages WHERE id = ?').get(messageId);
+    if (!msg) throw new Error('المسودة غير موجودة');
+    const customer = db.prepare('SELECT * FROM customers WHERE id = ?').get(msg.customer_id);
+    if (!customer) throw new Error('جهة الاتصال غير موجودة');
+    const finalText = editedBody !== null && editedBody !== undefined ? editedBody : msg.body;
+
+    if (manualLaunch) {
+      db.prepare("UPDATE messages SET body = ?, status = 'manual_pending', send_error = '' WHERE id = ?").run(finalText, messageId);
+      const updated = db.prepare('SELECT * FROM messages WHERE id = ?').get(messageId);
+      return { message: updated, delivery: { delivered: false, channel: 'manual_pending', waMsgId: '' } };
+    }
+
+    db.prepare("UPDATE messages SET body = ?, status = 'pending', send_error = '' WHERE id = ?").run(finalText, messageId);
+
+    let delivery = { delivered: false, channel: 'offline', error: '', waMsgId: '' };
+    try {
+      delivery = await this.sendPayloadToWhatsApp(customer, { text: finalText });
+    } catch (err) {
+      delivery = { delivered: false, channel: 'error', error: err.message, waMsgId: '' };
+    }
+
+    const finalStatus = delivery.delivered ? 'sent' : 'failed';
+    const sendError = delivery.delivered ? '' : (delivery.error || 'فشل الإرسال لعدم اتصال واتساب');
+    db.prepare("UPDATE messages SET status = ?, wa_msg_id = COALESCE(NULLIF(?, ''), wa_msg_id), send_error = ? WHERE id = ?")
+      .run(finalStatus, delivery.waMsgId || '', sendError, messageId);
+    const updated = db.prepare('SELECT * FROM messages WHERE id = ?').get(messageId);
+    return { message: updated, delivery };
+  }
+
+  async retryMessage(messageId) {
+    const msg = db.prepare('SELECT * FROM messages WHERE id = ?').get(messageId);
+    if (!msg) {
+      const err = new Error('الرسالة غير موجودة');
+      err.statusCode = 404;
+      throw err;
+    }
+    const customer = db.prepare('SELECT * FROM customers WHERE id = ?').get(msg.customer_id);
+    if (!customer) {
+      const err = new Error('جهة الاتصال غير موجودة');
+      err.statusCode = 404;
+      throw err;
+    }
+
+    db.prepare("UPDATE messages SET status = 'pending', send_error = '' WHERE id = ?").run(messageId);
+    let imageBuffer = null;
+    if (msg.media_type === 'image' && msg.media_url && msg.media_url.startsWith('/uploads/')) {
+      const filePath = path.join(UPLOADS_DIR, path.basename(msg.media_url));
+      if (fs.existsSync(filePath)) {
+        imageBuffer = fs.readFileSync(filePath);
+      }
+    }
+
+    let delivery = { delivered: false, channel: 'offline', error: '', waMsgId: '' };
+    try {
+      delivery = await this.sendPayloadToWhatsApp(customer, {
+        text: msg.body || '',
+        imageBuffer,
+        imageMime: msg.media_mime || 'image/png',
+      });
+    } catch (err) {
+      delivery = { delivered: false, channel: 'error', error: err.message, waMsgId: '' };
+    }
+
+    const finalStatus = delivery.delivered ? 'sent' : 'failed';
+    const sendError = delivery.delivered ? '' : (delivery.error || 'فشل الإرسال لعدم اتصال واتساب');
+    db.prepare("UPDATE messages SET status = ?, wa_msg_id = COALESCE(NULLIF(?, ''), wa_msg_id), send_error = ? WHERE id = ?")
+      .run(finalStatus, delivery.waMsgId || '', sendError, messageId);
     const updated = db.prepare('SELECT * FROM messages WHERE id = ?').get(messageId);
     return { message: updated, delivery };
   }

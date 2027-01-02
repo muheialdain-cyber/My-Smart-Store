@@ -1,9 +1,26 @@
-const { app, BrowserWindow, session, shell, dialog } = require('electron');
+const { app, BrowserWindow, Tray, Menu, nativeImage, session, shell, dialog } = require('electron');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 
 let mainWindow = null;
+let tray = null;
 let httpServer = null;
+let isQuitting = false;
+let actualPort = 3456;
+
+// P1-C6: Prevent launching two instances of My Smart Store simultaneously
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow) {
+      if (!mainWindow.isVisible()) mainWindow.show();
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
+    }
+  });
+}
 
 async function startBackend() {
   const userDataDir = path.join(app.getPath('userData'), 'data');
@@ -12,8 +29,9 @@ async function startBackend() {
   const serverEntry = pathToFileURL(path.join(__dirname, '..', 'server', 'index.mjs')).href;
   const { startServer } = await import(serverEntry);
 
+  const bindHost = process.env.WASITA_HOST || '127.0.0.1';
   try {
-    return await startServer(3456, '0.0.0.0');
+    return await startServer(3456, bindHost);
   } catch (err) {
     if (err && err.code === 'EADDRINUSE') {
       return await startServer(0, '127.0.0.1');
@@ -22,8 +40,44 @@ async function startBackend() {
   }
 }
 
+function showMainWindow() {
+  if (!mainWindow) return;
+  if (!mainWindow.isVisible()) mainWindow.show();
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.focus();
+}
+
+function setupSystemTray() {
+  if (tray) return;
+  try {
+    const iconPath = path.join(__dirname, '..', 'build', 'icon.png');
+    const icon = nativeImage.createFromPath(iconPath);
+    tray = new Tray(icon.isEmpty() ? nativeImage.createEmpty() : icon.resize({ width: 16, height: 16 }));
+    tray.setToolTip('متجري الذكي — يعمل في الخلفية');
+
+    const contextMenu = Menu.buildFromTemplate([
+      {
+        label: 'فتح متجري الذكي',
+        click: () => showMainWindow(),
+      },
+      { type: 'separator' },
+      {
+        label: 'خروج نهائي وإيقاف المتجر',
+        click: () => {
+          isQuitting = true;
+          app.quit();
+        },
+      },
+    ]);
+    tray.setContextMenu(contextMenu);
+    tray.on('click', () => showMainWindow());
+    tray.on('double-click', () => showMainWindow());
+  } catch (err) {
+    console.warn('[Electron] Tray initialization skipped:', err && err.message ? err.message : err);
+  }
+}
+
 async function createWindow() {
-  // Allow camera permissions for barcode sorting scanner
   session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => {
     if (['media', 'clipboard-read', 'clipboard-sanitized-write'].includes(permission)) {
       return callback(true);
@@ -31,16 +85,18 @@ async function createWindow() {
     callback(false);
   });
 
-  let actualPort = 3456;
   try {
     const started = await startBackend();
     httpServer = started.server;
     actualPort = started.port;
   } catch (err) {
     dialog.showErrorBox('خطأ في تشغيل متجري الذكي', String(err && err.message ? err.message : err));
+    isQuitting = true;
     app.quit();
     return;
   }
+
+  setupSystemTray();
 
   mainWindow = new BrowserWindow({
     width: 1280,
@@ -63,18 +119,36 @@ async function createWindow() {
 
   await mainWindow.loadURL(`http://127.0.0.1:${actualPort}`);
 
+  // Minimize to System Tray instead of killing the WhatsApp connection when clicking X
+  mainWindow.on('close', (event) => {
+    if (!isQuitting && tray) {
+      event.preventDefault();
+      mainWindow.hide();
+    }
+  });
+
   mainWindow.on('closed', () => {
     mainWindow = null;
   });
 }
 
-app.whenReady().then(createWindow);
+if (gotSingleInstanceLock) {
+  app.whenReady().then(createWindow);
+}
+
+app.on('before-quit', () => {
+  isQuitting = true;
+  if (httpServer) {
+    try {
+      httpServer.close();
+    } catch {
+      // ignore
+    }
+  }
+});
 
 app.on('window-all-closed', () => {
-  if (httpServer) {
-    try { httpServer.close(); } catch {}
-  }
-  if (process.platform !== 'darwin') {
+  if (isQuitting && process.platform !== 'darwin') {
     app.quit();
   }
 });

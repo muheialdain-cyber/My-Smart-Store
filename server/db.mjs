@@ -8,10 +8,12 @@ export const ROOT_DIR = path.resolve(__dirname, '..');
 export const DATA_DIR = process.env.WASITA_DATA_DIR || path.join(ROOT_DIR, 'data');
 export const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
 export const WA_AUTH_DIR = path.join(DATA_DIR, 'wa-auth');
+export const AUTO_BACKUPS_DIR = path.join(DATA_DIR, 'auto-backups');
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 fs.mkdirSync(WA_AUTH_DIR, { recursive: true });
+fs.mkdirSync(AUTO_BACKUPS_DIR, { recursive: true });
 
 export const db = new DatabaseSync(path.join(DATA_DIR, 'wasita.db'));
 db.exec('PRAGMA journal_mode = WAL;');
@@ -25,8 +27,8 @@ CREATE TABLE IF NOT EXISTS settings (
 
 CREATE TABLE IF NOT EXISTS customers (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  phone TEXT UNIQUE NOT NULL,
-  jid TEXT,
+  phone TEXT NOT NULL DEFAULT '',
+  jid TEXT DEFAULT '',
   name TEXT NOT NULL,
   bag_number INTEGER UNIQUE,
   city TEXT DEFAULT '',
@@ -153,10 +155,66 @@ ensureColumn('messages', 'is_edited', 'INTEGER DEFAULT 0');
 ensureColumn('messages', 'original_body', "TEXT DEFAULT ''");
 ensureColumn('messages', 'edit_history_json', "TEXT DEFAULT ''");
 ensureColumn('messages', 'is_history', 'INTEGER DEFAULT 0');
+ensureColumn('messages', 'send_error', "TEXT DEFAULT ''");
 
+// Safe schema migration: if an older wasita.db had inline `phone TEXT UNIQUE NOT NULL`, convert to partial unique index
+// so multiple @lid contacts with empty phone='' can coexist safely without losing any existing rows.
+(function migrateLegacyCustomersUniquePhone() {
+  const row = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='customers'").get();
+  if (row?.sql && /phone\s+TEXT\s+UNIQUE/i.test(row.sql)) {
+    db.exec('PRAGMA foreign_keys = OFF;');
+    db.exec('BEGIN;');
+    try {
+      db.exec(`
+        CREATE TABLE customers_v2 (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          phone TEXT NOT NULL DEFAULT '',
+          jid TEXT DEFAULT '',
+          name TEXT NOT NULL,
+          bag_number INTEGER UNIQUE,
+          city TEXT DEFAULT '',
+          notes TEXT DEFAULT '',
+          ai_enabled INTEGER DEFAULT 1,
+          is_demo INTEGER DEFAULT 0,
+          created_at TEXT DEFAULT (datetime('now','localtime')),
+          updated_at TEXT DEFAULT (datetime('now','localtime')),
+          contact_type TEXT DEFAULT 'customer',
+          classification_source TEXT DEFAULT 'auto'
+        );
+        INSERT INTO customers_v2 (
+          id, phone, jid, name, bag_number, city, notes, ai_enabled, is_demo, created_at, updated_at, contact_type, classification_source
+        )
+        SELECT
+          id, COALESCE(phone, ''), COALESCE(jid, ''), name, bag_number, COALESCE(city, ''), COALESCE(notes, ''),
+          COALESCE(ai_enabled, 1), COALESCE(is_demo, 0), created_at, updated_at,
+          COALESCE(contact_type, 'customer'), COALESCE(classification_source, 'auto')
+        FROM customers;
+        DROP TABLE customers;
+        ALTER TABLE customers_v2 RENAME TO customers;
+      `);
+      db.exec('COMMIT;');
+    } catch (e) {
+      db.exec('ROLLBACK;');
+      throw e;
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+  }
+})();
+
+db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_customers_phone_nonempty ON customers(phone) WHERE phone != '';");
+db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_customers_jid_nonempty ON customers(jid) WHERE jid IS NOT NULL AND jid != '';");
 db.exec('CREATE INDEX IF NOT EXISTS idx_messages_wa_msg_id ON messages(wa_msg_id);');
 db.exec('CREATE INDEX IF NOT EXISTS idx_messages_customer_id ON messages(customer_id);');
 db.exec('CREATE INDEX IF NOT EXISTS idx_customers_contact_type ON customers(contact_type);');
+
+export const SECRET_SETTING_KEYS = new Set([
+  'gemini_api_key',
+  'whatsapp_cloud_token',
+  'whatsapp_cloud_verify_token',
+  'whatsapp_app_secret',
+  'server_pairing_token',
+]);
 
 export const DEFAULT_SETTINGS = {
   store_name: 'متجري الذكي',
@@ -165,6 +223,7 @@ export const DEFAULT_SETTINGS = {
   shein_commission_type: 'percent',
   shein_commission_value: '15',
   shein_shipping_per_item_sar: '8',
+  include_shipping_in_profit: '0',
   round_yer_to: '100',
   default_display_currency: 'BOTH',
   bot_mode: 'approve', // 'auto' | 'approve' | 'manual'
@@ -173,7 +232,7 @@ export const DEFAULT_SETTINGS = {
   whatsapp_cloud_phone_id: '',
   whatsapp_cloud_verify_token: 'my_smart_store_verify',
   gemini_api_key: '',
-  gemini_model: 'gemini-helium',
+  gemini_model: 'gemini-2.5-flash',
   bot_greeting:
     'أهلاً بكِ يا غالية 🌸 أرسلي لي صورة أو رابط المنتج من شي إن (أو أي منتج منزلي أو تجميل) مع المقاس المطلوب، وسأحسب لكِ السعر النهائي بالريال السعودي واليمني فوراً.',
 };
@@ -202,8 +261,23 @@ export function updateSettings(updates) {
 
 export function normalizePhone(raw) {
   if (!raw) return '';
-  let digits = String(raw).replace(/@.*$/, '').replace(/\D+/g, '');
+  const str = String(raw).trim();
+  if (!str) return '';
+  // Never treat WhatsApp @lid opaque IDs or synthetic non-phone tags as phone numbers
+  if (/@lid$/i.test(str) || /^(import_|restored_|merged_|lid_)/i.test(str)) {
+    return '';
+  }
+  const userPart = str.replace(/@.*$/, '').replace(/:\d+$/, '');
+  let digits = userPart.replace(/\D+/g, '');
   if (digits.startsWith('00')) digits = digits.slice(2);
+  // Canonicalize local Yemeni (77xxxxxxx / 077xxxxxxx -> 96777xxxxxxx) & Saudi (05xxxxxxxx -> 9665xxxxxxxx) numbers
+  if (/^0(7[01378]\d{7})$/.test(digits)) {
+    digits = '967' + digits.slice(1);
+  } else if (/^(7[01378]\d{7})$/.test(digits)) {
+    digits = '967' + digits;
+  } else if (/^0(5\d{8})$/.test(digits)) {
+    digits = '966' + digits.slice(1);
+  }
   return digits;
 }
 
@@ -221,7 +295,7 @@ export function getNextBagNumber() {
 
 export function getKnownSupplierPhones() {
   const catRows = db.prepare("SELECT DISTINCT supplier_phone FROM catalog_items WHERE supplier_phone != ''").all();
-  const custRows = db.prepare("SELECT phone FROM customers WHERE contact_type = 'supplier'").all();
+  const custRows = db.prepare("SELECT phone FROM customers WHERE contact_type = 'supplier' AND phone != ''").all();
   return [
     ...catRows.map((r) => normalizePhone(r.supplier_phone)),
     ...custRows.map((r) => normalizePhone(r.phone)),
@@ -229,23 +303,29 @@ export function getKnownSupplierPhones() {
 }
 
 export function findOrCreateCustomer({ phone, jid, name, contactType = 'customer', classificationSource = 'auto' }) {
-  const cleanPhone = normalizePhone(phone || jid);
+  const cleanJid = String(jid || '').trim();
+  const cleanPhone = normalizePhone(phone) || (!/@lid$/i.test(cleanJid) ? normalizePhone(cleanJid) : '');
   let customer = cleanPhone ? db.prepare('SELECT * FROM customers WHERE phone = ?').get(cleanPhone) : null;
-  if (!customer && jid) {
-    customer = db.prepare('SELECT * FROM customers WHERE jid = ?').get(jid);
+  if (!customer && cleanJid) {
+    customer = db.prepare('SELECT * FROM customers WHERE jid = ?').get(cleanJid);
   }
   const cType = ['customer', 'supplier', 'other'].includes(contactType) ? contactType : 'customer';
   if (!customer) {
     const bagNumber = cType === 'customer' ? getNextBagNumber() : null;
     const defaultLabel =
-      cType === 'supplier' ? `تاجر ${cleanPhone || ''}`.trim() : cType === 'other' ? `محادثة ${cleanPhone || ''}`.trim() : `زبونة #${bagNumber}`;
+      cType === 'supplier'
+        ? `تاجر ${cleanPhone || ''}`.trim()
+        : cType === 'other'
+        ? `محادثة ${cleanPhone || ''}`.trim()
+        : `زبونة #${bagNumber}`;
     const displayName = name?.trim() || defaultLabel;
     const aiEnabled = cType === 'customer' ? 1 : 0;
+    const storedJid = cleanJid || (cleanPhone ? `${cleanPhone}@s.whatsapp.net` : '');
     const res = db
       .prepare('INSERT INTO customers (phone, jid, name, bag_number, ai_enabled, contact_type, classification_source) VALUES (?, ?, ?, ?, ?, ?, ?)')
       .run(
-        cleanPhone || String(jid || `c_${Date.now()}`),
-        jid || `${cleanPhone}@s.whatsapp.net`,
+        cleanPhone,
+        storedJid,
         displayName,
         bagNumber,
         aiEnabled,
@@ -256,13 +336,20 @@ export function findOrCreateCustomer({ phone, jid, name, contactType = 'customer
   } else {
     const updates = [];
     const params = [];
+    if (cleanPhone && !customer.phone) {
+      const conflict = db.prepare('SELECT id FROM customers WHERE phone = ? AND id != ?').get(cleanPhone, customer.id);
+      if (!conflict) {
+        updates.push('phone = ?');
+        params.push(cleanPhone);
+      }
+    }
     if (name && name.trim() && (customer.name.startsWith('زبونة #') || customer.name.startsWith('تاجر ') || customer.name.startsWith('محادثة ') || customer.name === customer.phone)) {
       updates.push('name = ?');
       params.push(name.trim());
     }
-    if (jid && (!customer.jid || (customer.jid.endsWith('@lid') && jid.endsWith('@s.whatsapp.net')))) {
+    if (cleanJid && (!customer.jid || (customer.jid.endsWith('@lid') && cleanJid.endsWith('@s.whatsapp.net')))) {
       updates.push('jid = ?');
-      params.push(jid);
+      params.push(cleanJid);
     }
     if (updates.length > 0) {
       updates.push("updated_at = datetime('now','localtime')");
@@ -272,6 +359,42 @@ export function findOrCreateCustomer({ phone, jid, name, contactType = 'customer
     }
   }
   return customer;
+}
+
+export function createCustomerStrict({ name, phone, city = '', notes = '', contactType = 'customer' }) {
+  const cleanName = String(name || '').trim();
+  const cleanPhone = normalizePhone(phone);
+  if (!cleanName || !cleanPhone || cleanPhone.length < 7) {
+    const err = new Error('يرجى إدخال اسم الزبونة ورقم واتساب صحيح');
+    err.statusCode = 400;
+    throw err;
+  }
+  const existing = db.prepare('SELECT * FROM customers WHERE phone = ?').get(cleanPhone);
+  if (existing) {
+    const err = new Error(`رقم الواتساب (${cleanPhone}) مسجّل مسبقاً باسم «${existing.name}»`);
+    err.statusCode = 409;
+    err.existingCustomer = existing;
+    throw err;
+  }
+  const cType = ['customer', 'supplier', 'other'].includes(contactType) ? contactType : 'customer';
+  const bagNumber = cType === 'customer' ? getNextBagNumber() : null;
+  const aiEnabled = cType === 'customer' ? 1 : 0;
+  const res = db
+    .prepare(
+      'INSERT INTO customers (phone, jid, name, bag_number, city, notes, ai_enabled, contact_type, classification_source) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+    )
+    .run(
+      cleanPhone,
+      `${cleanPhone}@s.whatsapp.net`,
+      cleanName,
+      bagNumber,
+      String(city || '').trim(),
+      String(notes || '').trim(),
+      aiEnabled,
+      cType,
+      'manual'
+    );
+  return getCustomerSummary(Number(res.lastInsertRowid));
 }
 
 export function reclassifyContact(customerId, nextType, source = 'manual') {
@@ -356,6 +479,32 @@ export function archiveMessage({
     );
   const row = db.prepare('SELECT * FROM messages WHERE id = ?').get(ins.lastInsertRowid);
   return { message: row, inserted: true };
+}
+
+const DELIVERY_STATUS_RANK = {
+  draft: 0,
+  manual_pending: 1,
+  failed: 1,
+  pending: 2,
+  sent: 3,
+  delivered: 4,
+  read: 5,
+};
+
+export function updateMessageDeliveryStatus(waMsgId, nextStatus, sendError = '') {
+  if (!waMsgId || !nextStatus) return null;
+  const existing = findMessageByWaId(waMsgId);
+  if (!existing) return null;
+  if (nextStatus === 'failed') {
+    db.prepare('UPDATE messages SET status = ?, send_error = ? WHERE id = ?').run('failed', String(sendError || ''), existing.id);
+    return db.prepare('SELECT * FROM messages WHERE id = ?').get(existing.id);
+  }
+  const curRank = DELIVERY_STATUS_RANK[existing.status] ?? 0;
+  const nextRank = DELIVERY_STATUS_RANK[nextStatus] ?? 0;
+  if (nextRank >= curRank) {
+    db.prepare("UPDATE messages SET status = ?, send_error = '' WHERE id = ?").run(nextStatus, existing.id);
+  }
+  return db.prepare('SELECT * FROM messages WHERE id = ?').get(existing.id);
 }
 
 export function markMessageRevoked(waMsgId) {
@@ -531,6 +680,34 @@ function extractLocalMediaFilename(url) {
   return '';
 }
 
+function stripSecretsFromSettings(rawSettings) {
+  if (!rawSettings || typeof rawSettings !== 'object') return {};
+  const clean = {};
+  for (const [k, v] of Object.entries(rawSettings)) {
+    if (!SECRET_SETTING_KEYS.has(k)) {
+      clean[k] = v;
+    }
+  }
+  return clean;
+}
+
+function computeBackupFinancialTotals(orderItems = [], payments = []) {
+  const activeOrders = (orderItems || []).filter((i) => i && i.status !== 'quoted' && i.status !== 'cancelled');
+  const totalSellSar = Number(activeOrders.reduce((s, i) => s + Number(i.total_sell_sar || 0), 0).toFixed(2));
+  const totalSellYer = Math.round(activeOrders.reduce((s, i) => s + Number(i.total_sell_yer || 0), 0));
+  const totalPaidSar = Number((payments || []).reduce((s, p) => s + Number(p.amount_sar || 0), 0).toFixed(2));
+  const totalPaidYer = Math.round((payments || []).reduce((s, p) => s + Number(p.amount_yer || 0), 0));
+  return {
+    confirmedOrdersCount: activeOrders.length,
+    totalSellSar,
+    totalSellYer,
+    totalPaidSar,
+    totalPaidYer,
+    totalRemainingSar: Math.max(0, Number((totalSellSar - totalPaidSar).toFixed(2))),
+    totalRemainingYer: Math.max(0, Math.round(totalSellYer - totalPaidYer)),
+  };
+}
+
 function normalizeBackupData(payload) {
   const raw = payload?.data && typeof payload.data === 'object' ? payload.data : payload;
   if (!raw || typeof raw !== 'object') {
@@ -550,7 +727,7 @@ function normalizeBackupData(payload) {
     : [];
   const payments = Array.isArray(raw.payments) ? raw.payments : [];
   const messages = Array.isArray(raw.messages) ? raw.messages : [];
-  const settings = raw.settings && typeof raw.settings === 'object' ? raw.settings : null;
+  const settings = raw.settings && typeof raw.settings === 'object' ? stripSecretsFromSettings(raw.settings) : null;
 
   const hasValidHeader =
     payload?.format === 'my-smart-store-backup' ||
@@ -577,9 +754,10 @@ function normalizeBackupData(payload) {
 export function summarizeBackupPayload(payload) {
   const data = normalizeBackupData(payload);
   const mediaFiles = Array.isArray(payload?.mediaFiles) ? payload.mediaFiles : [];
+  const totals = computeBackupFinancialTotals(data.order_items, data.payments);
   return {
     format: payload?.format || 'my-smart-store-backup',
-    version: Number(payload?.version || 1),
+    version: Number(payload?.version || 2),
     exportedAt: payload?.exportedAt || '',
     source: payload?.source || 'unknown',
     counts: {
@@ -592,43 +770,47 @@ export function summarizeBackupPayload(payload) {
       mediaFiles: mediaFiles.length,
       hasSettings: Boolean(data.settings),
     },
+    totals,
   };
 }
 
-export function exportFullBackup() {
-  const settings = getSettings();
+export function exportFullBackup({ includeMedia = true } = {}) {
+  const settings = stripSecretsFromSettings(getSettings());
   const customers = db.prepare('SELECT * FROM customers ORDER BY id ASC').all();
   const catalog_items = db.prepare('SELECT * FROM catalog_items ORDER BY id ASC').all();
   const batches = db.prepare('SELECT * FROM batches ORDER BY id ASC').all();
   const order_items = db.prepare('SELECT * FROM order_items ORDER BY id ASC').all();
   const payments = db.prepare('SELECT * FROM payments ORDER BY id ASC').all();
   const messages = db.prepare('SELECT * FROM messages ORDER BY id ASC').all();
+  const totals = computeBackupFinancialTotals(order_items, payments);
 
   const fileMimeHint = new Map();
   const referencedNames = new Set();
 
-  for (const m of messages) {
-    const fn = extractLocalMediaFilename(m.media_url);
-    if (fn) {
-      referencedNames.add(fn);
-      if (m.media_mime) fileMimeHint.set(fn, m.media_mime);
+  if (includeMedia) {
+    for (const m of messages) {
+      const fn = extractLocalMediaFilename(m.media_url);
+      if (fn) {
+        referencedNames.add(fn);
+        if (m.media_mime) fileMimeHint.set(fn, m.media_mime);
+      }
     }
-  }
-  for (const it of order_items) {
-    const fn = extractLocalMediaFilename(it.image_url);
-    if (fn) referencedNames.add(fn);
-  }
-  for (const ci of catalog_items) {
-    const fn = extractLocalMediaFilename(ci.image_url);
-    if (fn) referencedNames.add(fn);
-  }
+    for (const it of order_items) {
+      const fn = extractLocalMediaFilename(it.image_url);
+      if (fn) referencedNames.add(fn);
+    }
+    for (const ci of catalog_items) {
+      const fn = extractLocalMediaFilename(ci.image_url);
+      if (fn) referencedNames.add(fn);
+    }
 
-  try {
-    for (const entry of fs.readdirSync(UPLOADS_DIR)) {
-      if (!entry.startsWith('.')) referencedNames.add(entry);
+    try {
+      for (const entry of fs.readdirSync(UPLOADS_DIR)) {
+        if (!entry.startsWith('.')) referencedNames.add(entry);
+      }
+    } catch {
+      // uploads dir optional
     }
-  } catch {
-    // uploads dir optional
   }
 
   const MAX_SINGLE_FILE_BYTES = 8 * 1024 * 1024;
@@ -666,7 +848,7 @@ export function exportFullBackup() {
 
   return {
     format: 'my-smart-store-backup',
-    version: 1,
+    version: 2,
     exportedAt: new Date().toISOString(),
     source: 'server',
     counts: {
@@ -678,6 +860,7 @@ export function exportFullBackup() {
       messages: messages.length,
       mediaFiles: mediaFiles.length,
     },
+    totals,
     data: {
       settings,
       customers,
@@ -691,11 +874,60 @@ export function exportFullBackup() {
   };
 }
 
+export function saveServerAutoBackup({ kind = 'daily', dateKey = '' } = {}) {
+  fs.mkdirSync(AUTO_BACKUPS_DIR, { recursive: true });
+  const day = dateKey || formatLocalDateTime().slice(0, 10);
+  const id = kind === 'daily' ? `daily-${day}` : `pre-restore-${Date.now()}`;
+  const filename = `${id}.json`;
+  const snapshot = exportFullBackup({ includeMedia: false });
+  fs.writeFileSync(path.join(AUTO_BACKUPS_DIR, filename), JSON.stringify(snapshot), 'utf8');
+
+  // Keep at most latest 7 daily auto-backups and latest 5 pre-restore snapshots
+  const allFiles = fs.readdirSync(AUTO_BACKUPS_DIR).filter((f) => f.endsWith('.json')).sort();
+  const dailyFiles = allFiles.filter((f) => f.startsWith('daily-'));
+  while (dailyFiles.length > 7) {
+    const oldest = dailyFiles.shift();
+    if (oldest) fs.rmSync(path.join(AUTO_BACKUPS_DIR, oldest), { force: true });
+  }
+  const preFiles = allFiles.filter((f) => f.startsWith('pre-restore-'));
+  while (preFiles.length > 5) {
+    const oldest = preFiles.shift();
+    if (oldest) fs.rmSync(path.join(AUTO_BACKUPS_DIR, oldest), { force: true });
+  }
+  return { id, filename, exportedAt: snapshot.exportedAt, counts: snapshot.counts, totals: snapshot.totals };
+}
+
+export function listServerAutoBackups() {
+  fs.mkdirSync(AUTO_BACKUPS_DIR, { recursive: true });
+  const files = fs.readdirSync(AUTO_BACKUPS_DIR).filter((f) => f.endsWith('.json')).sort().reverse();
+  return files.map((f) => {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(path.join(AUTO_BACKUPS_DIR, f), 'utf8'));
+      return {
+        id: f.replace(/\.json$/, ''),
+        filename: f,
+        kind: f.startsWith('daily-') ? 'daily' : 'pre_restore',
+        exportedAt: parsed.exportedAt || '',
+        counts: parsed.counts || {},
+        totals: parsed.totals || {},
+      };
+    } catch {
+      return null;
+    }
+  }).filter(Boolean);
+}
+
 export function restoreFullBackup(payload, options = {}) {
   const mode = options.mode === 'merge' ? 'merge' : 'replace';
   const restoreSettings = options.restoreSettings !== false;
   const data = normalizeBackupData(payload);
   const mediaFiles = Array.isArray(payload?.mediaFiles) ? payload.mediaFiles : [];
+
+  let preRestoreSnapshotId = '';
+  if (!options.skipPreSnapshot) {
+    const snap = saveServerAutoBackup({ kind: 'pre_restore' });
+    preRestoreSnapshotId = snap.id;
+  }
 
   const restoredMediaMap = new Map();
   let mediaRestored = 0;
@@ -743,7 +975,7 @@ export function restoreFullBackup(payload, options = {}) {
   db.exec('BEGIN');
   try {
     if (restoreSettings && data.settings) {
-      updateSettings(data.settings);
+      updateSettings(stripSecretsFromSettings(data.settings));
     }
 
     if (mode === 'replace') {
@@ -751,6 +983,7 @@ export function restoreFullBackup(payload, options = {}) {
 
       const customerIdSet = new Set();
       const usedBagNumbers = new Set();
+      const usedPhones = new Set();
       const insertCustomer = db.prepare(`
         INSERT INTO customers (id, phone, jid, name, bag_number, city, notes, ai_enabled, is_demo, created_at, updated_at, contact_type, classification_source)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -764,11 +997,15 @@ export function restoreFullBackup(payload, options = {}) {
           bagNum = getNextBagNumber();
         }
         if (bagNum !== null) usedBagNumbers.add(bagNum);
-        const cleanPhone = normalizePhone(c.phone || '') || String(c.phone || `restored_${id}`);
+        let cleanPhone = normalizePhone(c.phone || '');
+        if (cleanPhone && usedPhones.has(cleanPhone)) {
+          cleanPhone = '';
+        }
+        if (cleanPhone) usedPhones.add(cleanPhone);
         insertCustomer.run(
           id,
           cleanPhone,
-          c.jid || null,
+          c.jid || (cleanPhone ? `${cleanPhone}@s.whatsapp.net` : ''),
           String(c.name || `جهة #${id}`),
           bagNum,
           String(c.city || ''),
@@ -1161,5 +1398,5 @@ export function restoreFullBackup(payload, options = {}) {
     throw err;
   }
 
-  return { ok: true, mode, stats };
+  return { ok: true, mode, stats, preRestoreSnapshotId };
 }

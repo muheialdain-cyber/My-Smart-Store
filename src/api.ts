@@ -1,7 +1,12 @@
 import { handleDemoRequest } from './demoStore';
 
 const SERVER_URL_KEY = 'mss_server_url';
+const PAIRING_TOKEN_KEY = 'mss_server_pairing_token';
+
+// P1-D8: Computed purely from runtime platform (Capacitor native or static GitHub Pages without a server URL).
+// NEVER flips permanently to true when a live backend server experiences a transient network disconnect!
 export let isStaticPreviewMode = false;
+export let lastServerConnectionOffline = false;
 
 export function getServerUrl(): string {
   try {
@@ -19,7 +24,53 @@ export function setServerUrl(url: string) {
   } catch {
     // ignore
   }
-  isStaticPreviewMode = false;
+  isStaticPreviewMode = isPureLocalRuntime();
+}
+
+export function getServerPairingToken(): string {
+  try {
+    return (localStorage.getItem(PAIRING_TOKEN_KEY) || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+export function setServerPairingToken(token: string) {
+  const clean = (token || '').trim();
+  try {
+    if (clean) localStorage.setItem(PAIRING_TOKEN_KEY, clean);
+    else localStorage.removeItem(PAIRING_TOKEN_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+export function isPureLocalRuntime(): boolean {
+  if (getServerUrl()) return false;
+  if (typeof window === 'undefined') return false;
+  const proto = window.location?.protocol || '';
+  const host = window.location?.hostname || '';
+  const isCap = Boolean((window as any).Capacitor?.isNativePlatform?.());
+  // Capacitor Android WebView uses https://localhost with Capacitor.isNativePlatform()===true, or capacitor:// / file://
+  if (isCap || proto === 'capacitor:' || proto === 'file:') return true;
+  // Static GitHub Pages hosting (no Node backend running on origin)
+  if (host.endsWith('github.io')) return true;
+  return false;
+}
+
+function notifyConnectionState(offline: boolean, message = '') {
+  lastServerConnectionOffline = offline;
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+    try {
+      window.dispatchEvent(
+        new CustomEvent('mss:server-connection', {
+          detail: { offline, message },
+        })
+      );
+    } catch {
+      // ignore in minimal test globals
+    }
+  }
 }
 
 export function openWhatsAppDirect(phone: string, text: string) {
@@ -60,23 +111,22 @@ export async function copyTextSafe(text: string): Promise<boolean> {
 
 export async function apiFetch<T = any>(url: string, options: RequestInit = {}): Promise<T> {
   const customBase = getServerUrl();
-  const isNativeOrStatic =
-    typeof window !== 'undefined' &&
-    (window.location.hostname.endsWith('github.io') ||
-      window.location.protocol === 'capacitor:' ||
-      window.location.protocol === 'file:' ||
-      Boolean((window as any).Capacitor?.isNativePlatform?.()));
+  const useLocalPhoneStore = isPureLocalRuntime();
 
-  if (!customBase && (isNativeOrStatic || isStaticPreviewMode)) {
+  if (useLocalPhoneStore) {
     isStaticPreviewMode = true;
+    notifyConnectionState(false);
     return (await handleDemoRequest(url, options)) as T;
   }
 
+  isStaticPreviewMode = false;
   const fullUrl = customBase && url.startsWith('/') ? `${customBase}${url}` : url;
-  const isFormData = options.body instanceof FormData;
-  const headers: Record<string, string> = isFormData
-    ? {}
-    : { 'Content-Type': 'application/json' };
+  const isFormData = typeof FormData !== 'undefined' && options.body instanceof FormData;
+  const headers: Record<string, string> = isFormData ? {} : { 'Content-Type': 'application/json' };
+  const pairingToken = getServerPairingToken();
+  if (pairingToken) {
+    headers['X-Store-Pairing-Token'] = pairingToken;
+  }
 
   try {
     const res = await fetch(fullUrl, {
@@ -85,25 +135,25 @@ export async function apiFetch<T = any>(url: string, options: RequestInit = {}):
     });
     const contentType = res.headers.get('content-type') || '';
     if (!contentType.includes('application/json')) {
-      if (!customBase) {
-        isStaticPreviewMode = true;
-        return (await handleDemoRequest(url, options)) as T;
-      }
-      throw new Error('تعذر الاتصال برابط خادم المتجر، تأكد من صحة الرابط');
+      const msg = 'انقطع الاتصال بالخادم أو استلمنا استجابة غير متوقعة — يرجى التحقق من تشغيل الخادم وإعادة المحاولة';
+      notifyConnectionState(true, msg);
+      throw new Error(msg);
     }
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      throw new Error(data.error || `HTTP ${res.status}`);
+      notifyConnectionState(false);
+      const err: any = new Error(data.error || `خطأ من الخادم (${res.status})`);
+      err.statusCode = res.status;
+      err.payload = data;
+      throw err;
     }
-    isStaticPreviewMode = false;
+    notifyConnectionState(false);
     return data as T;
   } catch (err: any) {
-    if (err instanceof TypeError) {
-      if (!customBase) {
-        isStaticPreviewMode = true;
-        return (await handleDemoRequest(url, options)) as T;
-      }
-      throw new Error('تعذر الوصول لخادم المتجر، تأكد من اتصالك بالشبكة وتشغيل الخادم');
+    if (err instanceof TypeError || /Failed to fetch|NetworkError|ECONNREFUSED|fetch failed/i.test(String(err?.message || ''))) {
+      const msg = 'انقطع الاتصال بالخادم — تحقق من اتصالك بالشبكة أو اضغط «إعادة المحاولة»';
+      notifyConnectionState(true, msg);
+      throw new Error(msg);
     }
     throw err;
   }

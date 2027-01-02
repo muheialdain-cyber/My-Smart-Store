@@ -2,6 +2,7 @@ package waengine
 
 import (
 	"context"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
@@ -39,60 +40,92 @@ type phoneInfo struct {
 }
 
 type statusResponse struct {
-	Provider    string     `json:"provider"`
-	Engine      string     `json:"engine"`
-	Status      string     `json:"status"`
-	QRString    string     `json:"qrString"`
-	PairingCode string     `json:"pairingCode"`
-	PhoneInfo   *phoneInfo `json:"phoneInfo"`
-	LastError   string     `json:"lastError"`
+	Provider      string     `json:"provider"`
+	Engine        string     `json:"engine"`
+	Status        string     `json:"status"`
+	StatusLabelAr string     `json:"statusLabelAr"`
+	HasSession    bool       `json:"hasSession"`
+	QRString      string     `json:"qrString"`
+	PairingCode   string     `json:"pairingCode"`
+	PhoneInfo     *phoneInfo `json:"phoneInfo"`
+	LastError     string     `json:"lastError"`
 }
 
 type inboxMessage struct {
-	Seq         int64  `json:"seq"`
-	EventType   string `json:"eventType"`   // "message" | "history" | "revoke" | "edit"
-	MsgID       string `json:"msgId"`
-	TargetMsgID string `json:"targetMsgId"`
-	Direction   string `json:"direction"`   // "in" | "out"
-	Phone       string `json:"phone"`
-	JID         string `json:"jid"`
-	Name        string `json:"name"`
-	Body        string `json:"body"`
-	MediaURL    string `json:"mediaUrl"`
-	MediaType   string `json:"mediaType"`
-	MediaName   string `json:"mediaName"`
-	MediaMime   string `json:"mediaMime"`
-	IsHistory   bool   `json:"isHistory"`
-	Timestamp   int64  `json:"timestamp"`
+	Seq           int64    `json:"seq"`
+	EventType     string   `json:"eventType"`   // "message" | "history" | "revoke" | "edit" | "receipt"
+	MsgID         string   `json:"msgId"`
+	TargetMsgID   string   `json:"targetMsgId"`
+	TargetMsgIDs  []string `json:"targetMsgIds,omitempty"`
+	ReceiptStatus string   `json:"receiptStatus,omitempty"` // "delivered" | "read" | "failed"
+	Direction     string   `json:"direction"`               // "in" | "out"
+	IsOwnerManual bool     `json:"isOwnerManual,omitempty"`
+	Phone         string   `json:"phone"`
+	JID           string   `json:"jid"`
+	Name          string   `json:"name"`
+	Body          string   `json:"body"`
+	MediaURL      string   `json:"mediaUrl"`
+	MediaType     string   `json:"mediaType"`
+	MediaName     string   `json:"mediaName"`
+	MediaMime     string   `json:"mediaMime"`
+	IsHistory     bool     `json:"isHistory"`
+	Timestamp     int64    `json:"timestamp"`
 }
 
 type engineManager struct {
-	mu            sync.Mutex
-	archiveMu     sync.Mutex
-	dataDir       string
-	mediaDir      string
-	port          int32
-	server        *http.Server
-	db            *sql.DB
-	archiveDB     *sql.DB
-	container     *sqlstore.Container
-	client        *whatsmeow.Client
-	status        string
-	qrString      string
-	pairingCode   string
-	phoneInfo     *phoneInfo
-	lastError     string
-	inbox         []inboxMessage
-	nextSeq       int64
-	recentSentIDs map[string]int64
-	lidToPN       map[string]string
-	nameCache     map[string]string
+	mu               sync.Mutex
+	archiveMu        sync.Mutex
+	dataDir          string
+	mediaDir         string
+	port             int32
+	authToken        string
+	server           *http.Server
+	db               *sql.DB
+	archiveDB        *sql.DB
+	container        *sqlstore.Container
+	client           *whatsmeow.Client
+	status           string
+	manualDisconnect bool
+	stopCh           chan struct{}
+	reconnectWakeCh  chan struct{}
+	qrString         string
+	pairingCode      string
+	phoneInfo        *phoneInfo
+	lastError        string
+	nextSeq          int64
+	ackedSeq         int64
+	recentSentIDs    map[string]int64
+	lidToPN          map[string]string
+	nameCache        map[string]string
 }
 
 var (
 	globalMu sync.Mutex
 	mgr      *engineManager
 )
+
+func statusArabicLabel(status string) string {
+	switch status {
+	case "connected":
+		return "متصل"
+	case "connecting":
+		return "جاري الاتصال"
+	case "reconnecting":
+		return "يعيد الاتصال"
+	case "qr_ready":
+		return "بانتظار مسح رمز الربط"
+	case "pairing_code_ready":
+		return "بانتظار إدخال كود الربط"
+	case "needs_relink":
+		return "يحتاج ربطاً جديداً"
+	case "banned_temp":
+		return "محظور مؤقتاً"
+	case "outdated":
+		return "التطبيق قديم"
+	default:
+		return "غير متصل"
+	}
+}
 
 func ensureAndroidDNS() {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -123,9 +156,23 @@ func ensureWritableTempDir(fallbackDir string) {
 	_ = os.Setenv("TMPDIR", fallbackDir)
 }
 
+func isAllowedAppOrigin(origin string) bool {
+	if origin == "" {
+		return true
+	}
+	o := strings.ToLower(strings.TrimSpace(origin))
+	if o == "https://localhost" || o == "capacitor://localhost" || o == "http://localhost" || o == "http://127.0.0.1" {
+		return true
+	}
+	if strings.HasPrefix(o, "http://localhost:") || strings.HasPrefix(o, "http://127.0.0.1:") || strings.HasPrefix(o, "https://localhost:") {
+		return true
+	}
+	return false
+}
+
 // StartServer starts the embedded local WhatsApp Multi-Device HTTP engine inside Android.
 // Returns "" on success, or an error string if binding failed.
-func StartServer(dataDir string, port int32) string {
+func StartServer(dataDir string, port int32, authToken string) string {
 	globalMu.Lock()
 	defer globalMu.Unlock()
 
@@ -133,7 +180,7 @@ func StartServer(dataDir string, port int32) string {
 		return ""
 	}
 	if port <= 0 {
-		port = 18456
+		port = 18457
 	}
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		return fmt.Sprintf("mkdir dataDir failed: %v", err)
@@ -143,13 +190,16 @@ func StartServer(dataDir string, port int32) string {
 	_ = os.MkdirAll(mediaDir, 0o755)
 
 	m := &engineManager{
-		dataDir:       dataDir,
-		mediaDir:      mediaDir,
-		port:          port,
-		status:        "disconnected",
-		recentSentIDs: make(map[string]int64),
-		lidToPN:       make(map[string]string),
-		nameCache:     make(map[string]string),
+		dataDir:         dataDir,
+		mediaDir:        mediaDir,
+		port:            port,
+		authToken:       strings.TrimSpace(authToken),
+		status:          "disconnected",
+		stopCh:          make(chan struct{}),
+		reconnectWakeCh: make(chan struct{}, 1),
+		recentSentIDs:   make(map[string]int64),
+		lidToPN:         make(map[string]string),
+		nameCache:       make(map[string]string),
 	}
 
 	if err := m.initArchiveDB(); err != nil {
@@ -157,15 +207,17 @@ func StartServer(dataDir string, port int32) string {
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/wa/health", m.withCORS(m.handleHealth))
-	mux.HandleFunc("/wa/status", m.withCORS(m.handleStatus))
-	mux.HandleFunc("/wa/pairing-code", m.withCORS(m.handlePairingCode))
-	mux.HandleFunc("/wa/connect", m.withCORS(m.handleConnectQR))
-	mux.HandleFunc("/wa/disconnect", m.withCORS(m.handleDisconnect))
-	mux.HandleFunc("/wa/send", m.withCORS(m.handleSend))
-	mux.HandleFunc("/wa/inbox", m.withCORS(m.handleInbox))
-	mux.HandleFunc("/wa/media/", m.withCORS(m.handleMedia))
-	mux.HandleFunc("/wa/media-restore", m.withCORS(m.handleMediaRestore))
+	mux.HandleFunc("/wa/health", m.withGuard(false, false, m.handleHealth))
+	mux.HandleFunc("/wa/status", m.withGuard(true, false, m.handleStatus))
+	mux.HandleFunc("/wa/reconnect", m.withGuard(true, false, m.handleReconnect))
+	mux.HandleFunc("/wa/pairing-code", m.withGuard(true, false, m.handlePairingCode))
+	mux.HandleFunc("/wa/connect", m.withGuard(true, false, m.handleConnectQR))
+	mux.HandleFunc("/wa/disconnect", m.withGuard(true, false, m.handleDisconnect))
+	mux.HandleFunc("/wa/send", m.withGuard(true, false, m.handleSend))
+	mux.HandleFunc("/wa/inbox", m.withGuard(true, false, m.handleInbox))
+	mux.HandleFunc("/wa/inbox/ack", m.withGuard(true, false, m.handleInboxAck))
+	mux.HandleFunc("/wa/media/", m.withGuard(true, true, m.handleMedia))
+	mux.HandleFunc("/wa/media-restore", m.withGuard(true, false, m.handleMediaRestore))
 
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
 	ln, err := net.Listen("tcp", addr)
@@ -182,6 +234,8 @@ func StartServer(dataDir string, port int32) string {
 	}
 	m.server = srv
 	mgr = m
+
+	go m.reconnectSupervisorLoop()
 
 	go func() {
 		ensureAndroidDNS()
@@ -201,6 +255,11 @@ func StopServer() {
 	defer globalMu.Unlock()
 	if mgr == nil {
 		return
+	}
+	select {
+	case <-mgr.stopCh:
+	default:
+		close(mgr.stopCh)
 	}
 	mgr.closeClient(false)
 	if mgr.server != nil {
@@ -231,19 +290,72 @@ func (m *engineManager) initArchiveDB() error {
 			seq INTEGER PRIMARY KEY AUTOINCREMENT,
 			msg_id TEXT DEFAULT '',
 			event_type TEXT DEFAULT 'message',
+			dedup_key TEXT DEFAULT '',
 			payload_json TEXT NOT NULL
 		);
 		CREATE INDEX IF NOT EXISTS idx_wa_events_msg_id ON wa_events(msg_id);
+		CREATE TABLE IF NOT EXISTS wa_meta (
+			key TEXT PRIMARY KEY,
+			value TEXT NOT NULL
+		);
 	`)
 	if err != nil {
 		_ = adb.Close()
 		return err
 	}
+	// Migrate older archive.db tables that did not yet have dedup_key
+	hasDedup := false
+	rows, qerr := adb.Query("PRAGMA table_info(wa_events)")
+	if qerr == nil {
+		for rows.Next() {
+			var cid int
+			var name, ctype string
+			var notnull int
+			var dflt sql.NullString
+			var pk int
+			if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err == nil && name == "dedup_key" {
+				hasDedup = true
+			}
+		}
+		_ = rows.Close()
+	}
+	if !hasDedup {
+		_, _ = adb.Exec("ALTER TABLE wa_events ADD COLUMN dedup_key TEXT DEFAULT '';")
+	}
+	_, _ = adb.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_wa_events_dedup ON wa_events(dedup_key) WHERE dedup_key != '';")
+
 	var maxSeq int64
 	_ = adb.QueryRow("SELECT COALESCE(MAX(seq), 0) FROM wa_events").Scan(&maxSeq)
+	var ackStr string
+	_ = adb.QueryRow("SELECT value FROM wa_meta WHERE key = 'acked_seq'").Scan(&ackStr)
+	ackSeq, _ := strconv.ParseInt(ackStr, 10, 64)
+
 	m.archiveDB = adb
 	m.nextSeq = maxSeq
+	m.ackedSeq = ackSeq
 	return nil
+}
+
+func computeEventDedupKey(ev inboxMessage) string {
+	switch ev.EventType {
+	case "", "message", "history":
+		if ev.MsgID != "" {
+			return "msg:" + ev.MsgID
+		}
+	case "revoke":
+		if ev.TargetMsgID != "" {
+			return "revoke:" + ev.TargetMsgID
+		}
+	case "edit":
+		if ev.MsgID != "" {
+			return "edit:" + ev.MsgID
+		}
+	case "receipt":
+		if len(ev.TargetMsgIDs) > 0 && ev.ReceiptStatus != "" {
+			return "rcpt:" + ev.ReceiptStatus + ":" + strings.Join(ev.TargetMsgIDs, ",")
+		}
+	}
+	return ""
 }
 
 func (m *engineManager) appendArchiveEvents(eventsList []inboxMessage) {
@@ -254,13 +366,6 @@ func (m *engineManager) appendArchiveEvents(eventsList []inboxMessage) {
 	defer m.archiveMu.Unlock()
 
 	if m.archiveDB == nil {
-		m.mu.Lock()
-		for _, ev := range eventsList {
-			m.nextSeq++
-			ev.Seq = m.nextSeq
-			m.inbox = append(m.inbox, ev)
-		}
-		m.mu.Unlock()
 		return
 	}
 
@@ -268,7 +373,7 @@ func (m *engineManager) appendArchiveEvents(eventsList []inboxMessage) {
 	if err != nil {
 		return
 	}
-	stmt, err := tx.Prepare("INSERT INTO wa_events (msg_id, event_type, payload_json) VALUES (?, ?, ?)")
+	stmt, err := tx.Prepare("INSERT OR IGNORE INTO wa_events (msg_id, event_type, dedup_key, payload_json) VALUES (?, ?, ?, ?)")
 	if err != nil {
 		_ = tx.Rollback()
 		return
@@ -279,16 +384,20 @@ func (m *engineManager) appendArchiveEvents(eventsList []inboxMessage) {
 		if ev.EventType == "" {
 			ev.EventType = "message"
 		}
+		dedupKey := computeEventDedupKey(ev)
 		b, merr := json.Marshal(ev)
 		if merr != nil {
 			continue
 		}
-		res, ierr := stmt.Exec(ev.MsgID, ev.EventType, string(b))
+		res, ierr := stmt.Exec(ev.MsgID, ev.EventType, dedupKey, string(b))
 		if ierr != nil {
 			continue
 		}
+		affected, _ := res.RowsAffected()
+		if affected == 0 {
+			continue
+		}
 		seq, _ := res.LastInsertId()
-		ev.Seq = seq
 		if seq > m.nextSeq {
 			m.nextSeq = seq
 		}
@@ -300,7 +409,28 @@ func (m *engineManager) appendArchiveEvent(ev inboxMessage) {
 	m.appendArchiveEvents([]inboxMessage{ev})
 }
 
-func (m *engineManager) withCORS(next http.HandlerFunc) http.HandlerFunc {
+func (m *engineManager) checkAuthToken(r *http.Request, allowQueryToken bool) bool {
+	if m.authToken == "" {
+		return true
+	}
+	var candidate string
+	authHdr := strings.TrimSpace(r.Header.Get("Authorization"))
+	if strings.HasPrefix(strings.ToLower(authHdr), "bearer ") {
+		candidate = strings.TrimSpace(authHdr[7:])
+	}
+	if candidate == "" {
+		candidate = strings.TrimSpace(r.Header.Get("X-Engine-Token"))
+	}
+	if candidate == "" && allowQueryToken {
+		candidate = strings.TrimSpace(r.URL.Query().Get("token"))
+	}
+	if len(candidate) != len(m.authToken) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(candidate), []byte(m.authToken)) == 1
+}
+
+func (m *engineManager) withGuard(requireAuth bool, allowQueryToken bool, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
 			if rec := recover(); rec != nil {
@@ -310,13 +440,29 @@ func (m *engineManager) withCORS(next http.HandlerFunc) http.HandlerFunc {
 				})
 			}
 		}()
-		w.Header().Set("Access-Control-Allow-Origin", "*")
+
+		origin := strings.TrimSpace(r.Header.Get("Origin"))
+		if origin != "" {
+			if !isAllowedAppOrigin(origin) {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "origin not allowed"})
+				return
+			}
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Vary", "Origin")
+		}
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Engine-Token")
+
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
+
+		if requireAuth && !m.checkAuthToken(r, allowQueryToken) {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized engine request"})
+			return
+		}
+
 		next(w, r)
 	}
 }
@@ -327,6 +473,31 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+func (m *engineManager) hasSavedDeviceOnDisk() bool {
+	dbPath := filepath.Join(m.dataDir, "whatsmeow.db")
+	if _, err := os.Stat(dbPath); err != nil {
+		return false
+	}
+	dsn := "file:" + dbPath + "?mode=ro&_busy_timeout=2000&_temp_store=MEMORY"
+	rdb, err := sql.Open("sqlite3", dsn)
+	if err != nil {
+		return false
+	}
+	defer rdb.Close()
+	var count int
+	if err := rdb.QueryRow("SELECT COUNT(*) FROM whatsmeow_device WHERE jid IS NOT NULL AND jid != ''").Scan(&count); err != nil {
+		return false
+	}
+	return count > 0
+}
+
+func (m *engineManager) hasSessionLocked() bool {
+	if m.client != nil && m.client.Store != nil && m.client.Store.ID != nil {
+		return true
+	}
+	return m.hasSavedDeviceOnDisk()
+}
+
 func (m *engineManager) statusSnapshot() statusResponse {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -335,14 +506,17 @@ func (m *engineManager) statusSnapshot() statusResponse {
 		cp := *m.phoneInfo
 		pi = &cp
 	}
+	hasSess := m.hasSessionLocked()
 	return statusResponse{
-		Provider:    "baileys",
-		Engine:      "whatsmeow-native",
-		Status:      m.status,
-		QRString:    m.qrString,
-		PairingCode: m.pairingCode,
-		PhoneInfo:   pi,
-		LastError:   m.lastError,
+		Provider:      "baileys",
+		Engine:        "whatsmeow-native",
+		Status:        m.status,
+		StatusLabelAr: statusArabicLabel(m.status),
+		HasSession:    hasSess,
+		QRString:      m.qrString,
+		PairingCode:   m.pairingCode,
+		PhoneInfo:     pi,
+		LastError:     m.lastError,
 	}
 }
 
@@ -374,6 +548,8 @@ func (m *engineManager) openClientLocked() (*whatsmeow.Client, error) {
 	}
 
 	cli := whatsmeow.NewClient(deviceStore, waLog.Noop)
+	cli.EnableAutoReconnect = true
+	cli.InitialAutoReconnect = true
 	cli.AddEventHandler(m.handleEvent)
 
 	m.db = rawDB
@@ -392,9 +568,10 @@ func (m *engineManager) closeClient(clearAuth bool) {
 	m.status = "disconnected"
 	m.qrString = ""
 	m.pairingCode = ""
-	m.phoneInfo = nil
 	if clearAuth {
+		m.phoneInfo = nil
 		m.lastError = ""
+		m.manualDisconnect = false
 	}
 	dataDir := m.dataDir
 	m.mu.Unlock()
@@ -417,20 +594,99 @@ func (m *engineManager) closeClient(clearAuth bool) {
 	}
 }
 
+func (m *engineManager) signalReconnectWake() {
+	select {
+	case m.reconnectWakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (m *engineManager) reconnectSupervisorLoop() {
+	backoff := 3 * time.Second
+	for {
+		select {
+		case <-m.stopCh:
+			return
+		case <-m.reconnectWakeCh:
+			backoff = 2 * time.Second
+		case <-time.After(backoff):
+		}
+
+		select {
+		case <-m.stopCh:
+			return
+		default:
+		}
+
+		m.mu.Lock()
+		manual := m.manualDisconnect
+		st := m.status
+		cli := m.client
+		hasSess := m.hasSessionLocked()
+		m.mu.Unlock()
+
+		if manual || !hasSess {
+			backoff = 6 * time.Second
+			continue
+		}
+		if st == "needs_relink" || st == "outdated" || st == "banned_temp" || st == "qr_ready" || st == "pairing_code_ready" {
+			backoff = 8 * time.Second
+			continue
+		}
+		if cli != nil && cli.IsConnected() {
+			backoff = 8 * time.Second
+			continue
+		}
+
+		ensureAndroidDNS()
+		if err := m.tryResumeExistingSession(); err != nil {
+			if backoff < 30*time.Second {
+				backoff *= 2
+				if backoff > 30*time.Second {
+					backoff = 30 * time.Second
+				}
+			}
+		} else {
+			backoff = 6 * time.Second
+		}
+	}
+}
+
 func (m *engineManager) tryResumeExistingSession() error {
 	dbPath := filepath.Join(m.dataDir, "whatsmeow.db")
 	if _, err := os.Stat(dbPath); err != nil {
 		return nil
 	}
 	m.mu.Lock()
+	if m.manualDisconnect {
+		m.mu.Unlock()
+		return nil
+	}
 	cli, err := m.openClientLocked()
 	if err != nil {
 		m.mu.Unlock()
 		return err
 	}
 	hasSession := cli.Store != nil && cli.Store.ID != nil
+	if hasSession && cli.IsConnected() {
+		m.status = "connected"
+		m.mu.Unlock()
+		return nil
+	}
 	if hasSession {
-		m.status = "connecting"
+		if m.status != "reconnecting" {
+			m.status = "connecting"
+		}
+		if m.phoneInfo == nil {
+			name := cli.Store.PushName
+			if name == "" {
+				name = cli.Store.BusinessName
+			}
+			if name == "" {
+				name = "واتساب الأعمال"
+			}
+			m.phoneInfo = &phoneInfo{ID: cli.Store.ID.User, Name: name}
+		}
 	}
 	m.mu.Unlock()
 
@@ -438,9 +694,13 @@ func (m *engineManager) tryResumeExistingSession() error {
 		return nil
 	}
 	if err := cli.Connect(); err != nil {
+		errLower := strings.ToLower(err.Error())
+		if strings.Contains(errLower, "already connected") || strings.Contains(errLower, "already connecting") {
+			return nil
+		}
 		m.mu.Lock()
-		m.status = "disconnected"
-		m.lastError = err.Error()
+		m.status = "reconnecting"
+		m.lastError = "بانتظار اتصال الشبكة لإعادة الاتصال تلقائياً..."
 		m.mu.Unlock()
 		return err
 	}
@@ -598,26 +858,30 @@ func isIgnoredChatJID(jid types.JID) bool {
 	return s == "status@broadcast" || strings.HasSuffix(s, "@g.us") || strings.HasSuffix(s, "@newsletter")
 }
 
+func isLIDServer(server string) bool {
+	return server == types.HiddenUserServer || server == types.HostedLIDServer || server == "lid" || server == "hosted.lid"
+}
+
 func (m *engineManager) resolvePeerIdentity(cli *whatsmeow.Client, chatJID, alt1, alt2 types.JID, isFromMe bool, pushName string) (phone, jidStr, name string) {
 	resolved := chatJID.ToNonAD()
-	if resolved.Server == types.HiddenUserServer || resolved.Server == types.HostedLIDServer {
-		if alt1.User != "" && (alt1.Server == types.DefaultUserServer || alt1.Server == types.HostedServer) {
+	if isLIDServer(resolved.Server) {
+		if alt1.User != "" && !isLIDServer(alt1.Server) && (alt1.Server == types.DefaultUserServer || alt1.Server == types.HostedServer) {
 			resolved = alt1.ToNonAD()
-		} else if alt2.User != "" && (alt2.Server == types.DefaultUserServer || alt2.Server == types.HostedServer) {
+		} else if alt2.User != "" && !isLIDServer(alt2.Server) && (alt2.Server == types.DefaultUserServer || alt2.Server == types.HostedServer) {
 			resolved = alt2.ToNonAD()
 		} else {
 			m.mu.Lock()
 			cachedPN := m.lidToPN[resolved.String()]
 			m.mu.Unlock()
 			if cachedPN != "" {
-				if parsed, err := types.ParseJID(cachedPN); err == nil && parsed.User != "" {
+				if parsed, err := types.ParseJID(cachedPN); err == nil && parsed.User != "" && !isLIDServer(parsed.Server) {
 					resolved = parsed.ToNonAD()
 				}
 			} else if cli != nil && cli.Store != nil && cli.Store.LIDs != nil {
 				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 				pnJID, err := cli.Store.LIDs.GetPNForLID(ctx, resolved)
 				cancel()
-				if err == nil && pnJID.User != "" {
+				if err == nil && pnJID.User != "" && !isLIDServer(pnJID.Server) {
 					resolved = pnJID.ToNonAD()
 					m.mu.Lock()
 					m.lidToPN[chatJID.ToNonAD().String()] = resolved.String()
@@ -627,8 +891,13 @@ func (m *engineManager) resolvePeerIdentity(cli *whatsmeow.Client, chatJID, alt1
 		}
 	}
 
-	phone = resolved.User
 	jidStr = resolved.String()
+	// CRITICAL: If LID could not be resolved to a real phone number, NEVER store LID digits as a phone number!
+	if isLIDServer(resolved.Server) {
+		phone = ""
+	} else {
+		phone = digitsOnlyRe.ReplaceAllString(resolved.User, "")
+	}
 
 	if cli != nil && cli.Store != nil && cli.Store.Contacts != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -661,7 +930,11 @@ func (m *engineManager) resolvePeerIdentity(cli *whatsmeow.Client, chatJID, alt1
 		name = strings.TrimSpace(pushName)
 	}
 	if name == "" {
-		name = phone
+		if phone != "" {
+			name = phone
+		} else {
+			name = "زبونة واتساب"
+		}
 	}
 	return phone, jidStr, name
 }
@@ -760,7 +1033,11 @@ func (m *engineManager) handleEvent(evt any) {
 	switch v := evt.(type) {
 	case *events.PairSuccess:
 		m.mu.Lock()
-		m.status = "connected"
+		// PairSuccess precedes actual session establishment; wait for Connected before marking connected!
+		if m.status != "connected" {
+			m.status = "connecting"
+		}
+		m.manualDisconnect = false
 		m.qrString = ""
 		m.pairingCode = ""
 		m.lastError = ""
@@ -774,6 +1051,7 @@ func (m *engineManager) handleEvent(evt any) {
 	case *events.Connected:
 		m.mu.Lock()
 		m.status = "connected"
+		m.manualDisconnect = false
 		m.qrString = ""
 		m.pairingCode = ""
 		m.lastError = ""
@@ -792,11 +1070,127 @@ func (m *engineManager) handleEvent(evt any) {
 		}
 		m.mu.Unlock()
 
+	case *events.Disconnected:
+		m.mu.Lock()
+		if m.manualDisconnect {
+			m.status = "disconnected"
+		} else if m.status != "needs_relink" && m.status != "outdated" && m.status != "banned_temp" {
+			m.status = "reconnecting"
+			m.lastError = "انقطع الاتصال مؤقتاً — يعيد الاتصال تلقائياً..."
+			m.signalReconnectWake()
+		}
+		m.mu.Unlock()
+
+	case *events.KeepAliveTimeout:
+		m.mu.Lock()
+		if m.status == "connected" || m.status == "connecting" {
+			m.status = "reconnecting"
+			m.lastError = "ضعف في اتصال الشبكة — جاري استعادة الاتصال..."
+		}
+		m.mu.Unlock()
+
+	case *events.KeepAliveRestored:
+		m.mu.Lock()
+		if m.status == "reconnecting" || m.status == "connecting" {
+			m.status = "connected"
+			m.lastError = ""
+		}
+		m.mu.Unlock()
+
+	case *events.StreamReplaced:
+		m.mu.Lock()
+		m.manualDisconnect = true
+		m.status = "disconnected"
+		m.lastError = "تم فتح جلسة واتساب من نافذة أخرى. اضغطي «إعادة الاتصال» للمتابعة هنا."
+		m.mu.Unlock()
+
+	case *events.ConnectFailure:
+		loggedOut := v != nil && (v.Reason.IsLoggedOut() || int(v.Reason) == 401 || int(v.Reason) == 403)
+		if loggedOut {
+			m.closeClient(true)
+			m.mu.Lock()
+			m.status = "needs_relink"
+			m.lastError = "انتهت صلاحية الجلسة من واتساب — يرجى إعادة الربط."
+			m.mu.Unlock()
+		} else {
+			m.mu.Lock()
+			m.status = "needs_relink"
+			msg := ""
+			if v != nil && v.Message != "" {
+				msg = " (" + v.Message + ")"
+			}
+			m.lastError = "تعذر إتمام مصادقة واتساب" + msg + " — يرجى إعادة الاتصال أو الربط."
+			m.mu.Unlock()
+		}
+
+	case *events.ClientOutdated:
+		m.mu.Lock()
+		m.manualDisconnect = true
+		m.status = "outdated"
+		m.lastError = "إصدار بروتوكول واتساب قديم ويحتاج تحديث التطبيق."
+		m.mu.Unlock()
+
+	case *events.TemporaryBan:
+		m.mu.Lock()
+		m.manualDisconnect = true
+		m.status = "banned_temp"
+		waitHint := ""
+		if v != nil && v.Expire > 0 {
+			mins := int(v.Expire.Minutes())
+			if mins > 0 {
+				waitHint = fmt.Sprintf(" (لمدة %d دقيقة تقريباً)", mins)
+			}
+		}
+		m.lastError = "حساب واتساب محظور مؤقتاً" + waitHint + " — يرجى الانتظار قبل إعادة المحاولة."
+		m.mu.Unlock()
+
 	case *events.LoggedOut:
 		m.closeClient(true)
 		m.mu.Lock()
+		m.status = "needs_relink"
 		m.lastError = "تم تسجيل الخروج من واتساب. يرجى إعادة الربط مجدداً."
 		m.mu.Unlock()
+
+	case *events.Receipt:
+		if v == nil || len(v.MessageIDs) == 0 || v.IsGroup || isIgnoredChatJID(v.Chat) {
+			return
+		}
+		// Ignore self-echo receipts from our own companion devices
+		if v.Type == types.ReceiptTypeSender || v.Type == types.ReceiptTypeReadSelf || v.Type == types.ReceiptTypePlayedSelf || v.Type == types.ReceiptTypeHistorySync || v.Type == types.ReceiptTypeRetry || v.Type == types.ReceiptTypePeerMsg || v.Type == types.ReceiptTypeInactive {
+			return
+		}
+		var receiptStatus string
+		switch v.Type {
+		case types.ReceiptTypeDelivered:
+			if v.IsFromMe {
+				return
+			}
+			receiptStatus = "delivered"
+		case types.ReceiptTypeRead, types.ReceiptTypePlayed:
+			if v.IsFromMe {
+				return
+			}
+			receiptStatus = "read"
+		case types.ReceiptTypeServerError:
+			receiptStatus = "failed"
+		default:
+			return
+		}
+		ids := make([]string, 0, len(v.MessageIDs))
+		for _, id := range v.MessageIDs {
+			if string(id) != "" {
+				ids = append(ids, string(id))
+			}
+		}
+		if len(ids) == 0 {
+			return
+		}
+		m.appendArchiveEvent(inboxMessage{
+			EventType:     "receipt",
+			TargetMsgIDs:  ids,
+			ReceiptStatus: receiptStatus,
+			Timestamp:     v.Timestamp.UnixMilli(),
+		})
 
 	case *events.Message:
 		if v == nil || v.Message == nil {
@@ -869,24 +1263,27 @@ func (m *engineManager) handleEvent(evt any) {
 		)
 
 		dir := "in"
+		isOwnerManual := false
 		if v.Info.IsFromMe {
 			dir = "out"
+			isOwnerManual = true
 		}
 
 		m.appendArchiveEvent(inboxMessage{
-			EventType: "message",
-			MsgID:     v.Info.ID,
-			Direction: dir,
-			Phone:     phone,
-			JID:       jidStr,
-			Name:      name,
-			Body:      body,
-			MediaURL:  mediaURL,
-			MediaType: mediaType,
-			MediaName: mediaName,
-			MediaMime: mediaMime,
-			IsHistory: false,
-			Timestamp: v.Info.Timestamp.UnixMilli(),
+			EventType:     "message",
+			MsgID:         v.Info.ID,
+			Direction:     dir,
+			IsOwnerManual: isOwnerManual,
+			Phone:         phone,
+			JID:           jidStr,
+			Name:          name,
+			Body:          body,
+			MediaURL:      mediaURL,
+			MediaType:     mediaType,
+			MediaName:     mediaName,
+			MediaMime:     mediaMime,
+			IsHistory:     false,
+			Timestamp:     v.Info.Timestamp.UnixMilli(),
 		})
 
 	case *events.HistorySync:
@@ -956,7 +1353,7 @@ func (m *engineManager) handleHistorySync(data *waHistorySync.HistorySync) {
 			convName = strings.TrimSpace(conv.GetDisplayName())
 		}
 		phone, jidStr, peerName := m.resolvePeerIdentity(cli, chatJID, altPN, types.JID{}, true, "")
-		if convName != "" && (peerName == "" || peerName == phone) {
+		if convName != "" && (peerName == "" || peerName == phone || peerName == "زبونة واتساب") {
 			peerName = convName
 		}
 
@@ -1008,7 +1405,7 @@ func (m *engineManager) handleHistorySync(data *waHistorySync.HistorySync) {
 				dir = "out"
 			}
 			msgPeerName := peerName
-			if !key.GetFromMe() && (msgPeerName == "" || msgPeerName == phone) && strings.TrimSpace(wm.GetPushName()) != "" {
+			if !key.GetFromMe() && (msgPeerName == "" || msgPeerName == phone || msgPeerName == "زبونة واتساب") && strings.TrimSpace(wm.GetPushName()) != "" {
 				msgPeerName = strings.TrimSpace(wm.GetPushName())
 			}
 
@@ -1036,10 +1433,46 @@ func (m *engineManager) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":     true,
 		"engine": "whatsmeow-native",
+		"port":   m.port,
 	})
 }
 
 func (m *engineManager) handleStatus(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, m.statusSnapshot())
+}
+
+func (m *engineManager) handleReconnect(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	ensureAndroidDNS()
+
+	m.mu.Lock()
+	hasSess := m.hasSessionLocked()
+	if !hasSess {
+		m.mu.Unlock()
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error": "لا توجد جلسة واتساب محفوظة لإعادة الاتصال — يرجى الربط أولاً.",
+		})
+		return
+	}
+	m.manualDisconnect = false
+	m.lastError = ""
+	m.mu.Unlock()
+
+	_ = m.tryResumeExistingSession()
+	m.signalReconnectWake()
+
+	// Give quick handshake up to 2.5s to transition to connected if network is warm
+	deadline := time.Now().Add(2500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		snap := m.statusSnapshot()
+		if snap.Status == "connected" {
+			break
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
 	writeJSON(w, http.StatusOK, m.statusSnapshot())
 }
 
@@ -1057,7 +1490,8 @@ func (m *engineManager) handlePairingCode(w http.ResponseWriter, r *http.Request
 		return
 	}
 	var req struct {
-		Phone string `json:"phone"`
+		Phone          string `json:"phone"`
+		ReplaceSession bool   `json:"replaceSession"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
 	cleanPhone := digitsOnlyRe.ReplaceAllString(req.Phone, "")
@@ -1069,12 +1503,23 @@ func (m *engineManager) handlePairingCode(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	m.mu.Lock()
+	hasSess := m.hasSessionLocked()
+	m.mu.Unlock()
+	if hasSess && !req.ReplaceSession {
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"error": "توجد جلسة واتساب محفوظة بالفعل. اضغطي «إعادة الاتصال» لاستعادتها، أو اختاري «تغيير الرقم» بعد التأكيد.",
+		})
+		return
+	}
+
 	ensureAndroidDNS()
 
-	// Fresh unregistered session for reliable pairing code generation
+	// Only cleared when no session exists or user explicitly confirmed ReplaceSession
 	m.closeClient(true)
 
 	m.mu.Lock()
+	m.manualDisconnect = false
 	m.status = "connecting"
 	m.lastError = ""
 	m.qrString = ""
@@ -1109,7 +1554,6 @@ func (m *engineManager) handlePairingCode(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Wait for the initial QR handshake signal (guarantees WebSocket is ready for PairPhone)
 	ready := false
 	select {
 	case evt, ok := <-qrChan:
@@ -1126,7 +1570,6 @@ func (m *engineManager) handlePairingCode(w http.ResponseWriter, r *http.Request
 	case <-time.After(15 * time.Second):
 	}
 
-	// Drain remaining QR events in background so channel never blocks during pairing
 	go func() {
 		for evt := range qrChan {
 			if evt.Event == "success" {
@@ -1177,19 +1620,32 @@ func (m *engineManager) handleConnectQR(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 		return
 	}
+	var req struct {
+		ReplaceSession bool `json:"replaceSession"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+
 	ensureAndroidDNS()
 
 	m.mu.Lock()
-	if m.status == "connected" && m.client != nil && m.client.IsConnected() {
+	if m.status == "connected" && m.client != nil && m.client.IsConnected() && !req.ReplaceSession {
 		m.mu.Unlock()
 		writeJSON(w, http.StatusOK, m.statusSnapshot())
 		return
 	}
+	hasSess := m.hasSessionLocked()
 	m.mu.Unlock()
+
+	// Preserve existing session unless ReplaceSession was explicitly requested!
+	if hasSess && !req.ReplaceSession {
+		m.handleReconnect(w, r)
+		return
+	}
 
 	m.closeClient(true)
 
 	m.mu.Lock()
+	m.manualDisconnect = false
 	m.status = "connecting"
 	m.lastError = ""
 	m.qrString = ""
@@ -1284,6 +1740,9 @@ func (m *engineManager) handleDisconnect(w http.ResponseWriter, r *http.Request)
 		ClearAuth bool `json:"clearAuth"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
+	m.mu.Lock()
+	m.manualDisconnect = !req.ClearAuth
+	m.mu.Unlock()
 	m.closeClient(req.ClearAuth)
 	writeJSON(w, http.StatusOK, m.statusSnapshot())
 }
@@ -1293,15 +1752,19 @@ func (m *engineManager) handleSend(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, 20*1024*1024)
 	var req struct {
-		Phone string `json:"phone"`
-		JID   string `json:"jid"`
-		Text  string `json:"text"`
+		Phone       string `json:"phone"`
+		JID         string `json:"jid"`
+		Text        string `json:"text"`
+		ImageBase64 string `json:"imageBase64"`
+		ImageMime   string `json:"imageMime"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
 	text := strings.TrimSpace(req.Text)
-	if text == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"delivered": false, "error": "empty text"})
+	imgDataStr := strings.TrimSpace(req.ImageBase64)
+	if text == "" && imgDataStr == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"delivered": false, "status": "failed", "error": "empty message"})
 		return
 	}
 
@@ -1311,7 +1774,7 @@ func (m *engineManager) handleSend(w http.ResponseWriter, r *http.Request) {
 	m.mu.Unlock()
 
 	if !connected {
-		writeJSON(w, http.StatusOK, map[string]any{"delivered": false, "channel": "not_connected"})
+		writeJSON(w, http.StatusOK, map[string]any{"delivered": false, "status": "failed", "channel": "not_connected", "error": "واتساب غير متصل حالياً"})
 		return
 	}
 
@@ -1323,19 +1786,58 @@ func (m *engineManager) handleSend(w http.ResponseWriter, r *http.Request) {
 	if err != nil || target.User == "" {
 		clean := digitsOnlyRe.ReplaceAllString(req.Phone, "")
 		if len(clean) < 7 {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"delivered": false, "error": "invalid phone"})
+			writeJSON(w, http.StatusBadRequest, map[string]any{"delivered": false, "status": "failed", "error": "invalid phone"})
 			return
 		}
 		target = types.NewJID(clean, types.DefaultUserServer)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
-	resp, err := cli.SendMessage(ctx, target, &waE2E.Message{
-		Conversation: proto.String(text),
-	})
+
+	var msgProto *waE2E.Message
+	if imgDataStr != "" {
+		if idx := strings.Index(imgDataStr, ";base64,"); idx >= 0 {
+			imgDataStr = imgDataStr[idx+8:]
+		}
+		rawBytes, decErr := base64.StdEncoding.DecodeString(imgDataStr)
+		if decErr != nil {
+			rawBytes, decErr = base64.RawStdEncoding.DecodeString(strings.TrimRight(imgDataStr, "="))
+		}
+		if decErr != nil || len(rawBytes) == 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"delivered": false, "status": "failed", "error": "invalid image base64"})
+			return
+		}
+		upResp, upErr := cli.Upload(ctx, rawBytes, whatsmeow.MediaImage)
+		if upErr != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"delivered": false, "status": "failed", "channel": "error", "error": upErr.Error()})
+			return
+		}
+		mime := strings.TrimSpace(req.ImageMime)
+		if mime == "" {
+			mime = "image/png"
+		}
+		msgProto = &waE2E.Message{
+			ImageMessage: &waE2E.ImageMessage{
+				URL:           proto.String(upResp.URL),
+				DirectPath:    proto.String(upResp.DirectPath),
+				MediaKey:      upResp.MediaKey,
+				Mimetype:      proto.String(mime),
+				FileEncSHA256: upResp.FileEncSHA256,
+				FileSHA256:    upResp.FileSHA256,
+				FileLength:    proto.Uint64(upResp.FileLength),
+				Caption:       proto.String(text),
+			},
+		}
+	} else {
+		msgProto = &waE2E.Message{
+			Conversation: proto.String(text),
+		}
+	}
+
+	resp, err := cli.SendMessage(ctx, target, msgProto)
 	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{"delivered": false, "channel": "error", "error": err.Error()})
+		writeJSON(w, http.StatusOK, map[string]any{"delivered": false, "status": "failed", "channel": "error", "error": err.Error()})
 		return
 	}
 	if resp.ID != "" {
@@ -1353,13 +1855,14 @@ func (m *engineManager) handleSend(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"delivered": true,
+		"status":    "sent",
 		"channel":   "whatsmeow",
 		"id":        resp.ID,
 	})
 }
 
 func (m *engineManager) handleInbox(w http.ResponseWriter, r *http.Request) {
-	since, _ := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)
+	sinceParam := strings.TrimSpace(r.URL.Query().Get("since"))
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	if limit <= 0 || limit > 500 {
 		limit = 200
@@ -1367,6 +1870,13 @@ func (m *engineManager) handleInbox(w http.ResponseWriter, r *http.Request) {
 
 	m.archiveMu.Lock()
 	defer m.archiveMu.Unlock()
+
+	since := m.ackedSeq
+	if sinceParam != "" {
+		if parsed, err := strconv.ParseInt(sinceParam, 10, 64); err == nil && parsed >= 0 {
+			since = parsed
+		}
+	}
 
 	out := []inboxMessage{}
 	var maxSeq int64
@@ -1399,26 +1909,42 @@ func (m *engineManager) handleInbox(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-	} else {
-		m.mu.Lock()
-		maxSeq = m.nextSeq
-		for _, msg := range m.inbox {
-			if msg.Seq > since {
-				if len(out) < limit {
-					out = append(out, msg)
-				} else {
-					hasMore = true
-					break
-				}
-			}
-		}
-		m.mu.Unlock()
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"messages": out,
 		"maxSeq":   maxSeq,
+		"ackedSeq": m.ackedSeq,
 		"hasMore":  hasMore,
+	})
+}
+
+func (m *engineManager) handleInboxAck(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req struct {
+		Seq int64 `json:"seq"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Seq < 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid seq"})
+		return
+	}
+	m.archiveMu.Lock()
+	defer m.archiveMu.Unlock()
+	if req.Seq > m.ackedSeq {
+		m.ackedSeq = req.Seq
+		if m.archiveDB != nil {
+			_, _ = m.archiveDB.Exec(
+				"INSERT INTO wa_meta (key, value) VALUES ('acked_seq', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+				strconv.FormatInt(m.ackedSeq, 10),
+			)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"ackedSeq": m.ackedSeq,
 	})
 }
 

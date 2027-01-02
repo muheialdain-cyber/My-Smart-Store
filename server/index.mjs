@@ -10,6 +10,7 @@ import {
   getSettings,
   updateSettings,
   findOrCreateCustomer,
+  createCustomerStrict,
   normalizePhone,
   archiveMessage,
   getKnownSupplierPhones,
@@ -21,6 +22,8 @@ import {
   summarizeBackupPayload,
   exportFullBackup,
   restoreFullBackup,
+  saveServerAutoBackup,
+  listServerAutoBackups,
 } from './db.mjs';
 import { calculateSheinPricing, buildQuoteReplyAr, buildInvoiceTextAr, formatDualPrice } from './pricing.mjs';
 import { lookupSheinProduct, buildSheinSearchUrl } from './shein.mjs';
@@ -133,10 +136,20 @@ app.get('/api/whatsapp/status', (req, res) => {
 app.post('/api/whatsapp/connect', async (req, res) => {
   try {
     const pairingPhone = String(req.body?.phone || '').trim();
-    const status = await whatsappManager.connect({ pairingPhone });
+    const replaceSession = Boolean(req.body?.replaceSession);
+    const status = await whatsappManager.connect({ pairingPhone, replaceSession });
     res.json(status);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(err.statusCode || 500).json({ error: err.message });
+  }
+});
+
+app.post('/api/whatsapp/reconnect', async (req, res) => {
+  try {
+    const status = await whatsappManager.reconnect();
+    res.json(status);
+  } catch (err) {
+    res.status(err.statusCode || 500).json({ error: err.message });
   }
 });
 
@@ -146,10 +159,11 @@ app.post('/api/whatsapp/pairing-code', async (req, res) => {
     if (phone.length < 9) {
       return res.status(400).json({ error: 'يرجى إدخال رقم الواتساب كاملاً مع رمز الدولة (مثلاً: 967771234567)' });
     }
-    const status = await whatsappManager.connect({ pairingPhone: phone });
+    const replaceSession = Boolean(req.body?.replaceSession);
+    const status = await whatsappManager.connect({ pairingPhone: phone, replaceSession });
     res.json(status);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(err.statusCode || 500).json({ error: err.message });
   }
 });
 
@@ -444,7 +458,8 @@ app.post('/api/chats/:customerId/send', async (req, res) => {
     if (!customer) return res.status(404).json({ error: 'جهة الاتصال غير موجودة' });
     const text = String(req.body?.body || '').trim();
     if (!text) return res.status(400).json({ error: 'الرسالة فارغة' });
-    const result = await whatsappManager.sendMessage(customer, text, { isAi: false });
+    const manualLaunch = Boolean(req.body?.manualLaunch);
+    const result = await whatsappManager.sendMessage(customer, text, { isAi: false, manualLaunch });
     res.json({ ok: true, ...result });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -455,10 +470,21 @@ app.post('/api/messages/:id/approve', async (req, res) => {
   try {
     const id = Number(req.params.id);
     const editedBody = req.body?.body;
-    const result = await whatsappManager.approveDraft(id, editedBody);
+    const manualLaunch = Boolean(req.body?.manualLaunch);
+    const result = await whatsappManager.approveDraft(id, editedBody, { manualLaunch });
     res.json({ ok: true, ...result });
   } catch (err) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/messages/:id/retry', async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const result = await whatsappManager.retryMessage(id);
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    res.status(err.statusCode || 500).json({ error: err.message });
   }
 });
 
@@ -488,16 +514,19 @@ app.get('/api/customers', (req, res) => {
 app.post('/api/customers', (req, res) => {
   try {
     const { name, phone, city = '', notes = '', contact_type = 'customer' } = req.body;
-    if (!name || !phone) return res.status(400).json({ error: 'الاسم ورقم الواتساب مطلوبان' });
-    const cType = ['customer', 'supplier', 'other'].includes(contact_type) ? contact_type : 'customer';
-    const customer = findOrCreateCustomer({ name, phone, contactType: cType, classificationSource: 'manual' });
-    db.prepare('UPDATE customers SET name = ?, city = ?, notes = ? WHERE id = ?').run(name.trim(), city, notes, customer.id);
-    if (cType !== customer.contact_type) {
-      reclassifyContact(customer.id, cType, 'manual');
-    }
-    res.json(getCustomerSummary(customer.id));
+    const created = createCustomerStrict({
+      name,
+      phone,
+      city,
+      notes,
+      contactType: contact_type,
+    });
+    res.json(created);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(err.statusCode || 500).json({
+      error: err.message,
+      existingCustomer: err.existingCustomer || undefined,
+    });
   }
 });
 
@@ -1060,6 +1089,14 @@ app.post('/api/backup/restore', backupUpload.single('file'), (req, res) => {
   }
 });
 
+app.get('/api/backup/auto-list', (req, res) => {
+  try {
+    res.json({ ok: true, backups: listServerAutoBackups() });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // Serve built React frontend
 const distDir = path.join(ROOT_DIR, 'dist');
 if (fs.existsSync(distDir)) {
@@ -1081,6 +1118,25 @@ export function startServer(port = Number(process.env.PORT || 3456), host = '0.0
       console.log(`  🌸 تطبيق متجري الذكي يعمل الآن!`);
       console.log(`  🌐 على الكمبيوتر: http://localhost:${actualPort}`);
       console.log(`================================================\n`);
+
+      // P1-C3: Auto-connect WhatsApp on startup if a registered session exists
+      whatsappManager.autoResumeIfSessionExists().catch(() => {});
+
+      // P1-F3: Create daily internal auto-backup (retaining latest 7)
+      try {
+        saveServerAutoBackup({ kind: 'daily' });
+      } catch {
+        // ignore non-fatal initial auto-backup error
+      }
+      const dailyTimer = setInterval(() => {
+        try {
+          saveServerAutoBackup({ kind: 'daily' });
+        } catch {
+          // ignore
+        }
+      }, 12 * 60 * 60 * 1000);
+      dailyTimer.unref?.();
+
       resolve({ server, port: actualPort });
     });
     server.on('error', reject);
