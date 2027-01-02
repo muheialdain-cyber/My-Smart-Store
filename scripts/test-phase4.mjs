@@ -254,10 +254,12 @@ async function main() {
       assert.ok(extContent.includes('X-Store-Pairing-Token'));
 
       const wf = fs.readFileSync(path.join(ROOT, '.github/workflows/build-releases.yml'), 'utf8');
+      const emuScript = fs.readFileSync(path.join(ROOT, 'scripts/ci-android-emulator-verify.sh'), 'utf8');
       assert.ok(!wf.includes('wasita2026'), 'Hardcoded legacy keystore password MUST NOT appear in build-releases.yml');
       assert.ok(!wf.includes('keytool -genkey'), 'Release workflow MUST FAIL rather than generating a fresh ephemeral keystore');
       assert.ok(wf.includes('ANDROID_KEYSTORE_BASE64'), 'Release workflow must require ANDROID_KEYSTORE_BASE64 secret');
-      assert.ok(wf.includes('upgrade_survival_check.json'), 'Emulator workflow must verify data survival across same-key upgrade');
+      assert.ok(wf.includes('ci-android-emulator-verify.sh'), 'Release workflow must invoke ci-android-emulator-verify.sh');
+      assert.ok(emuScript.includes('upgrade_survival_check.json'), 'Emulator script must verify data survival across same-key upgrade');
     });
 
     await test('P4-7: In-app Update Checker compares SemVer and verifies SHA-256 checksums strictly', async () => {
