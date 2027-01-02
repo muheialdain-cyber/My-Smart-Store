@@ -251,11 +251,17 @@ export const DEFAULT_SETTINGS = {
   whatsapp_cloud_token: '',
   whatsapp_cloud_phone_id: '',
   whatsapp_cloud_verify_token: 'my_smart_store_verify',
+  whatsapp_app_secret: '',
+  enable_lan_access: '0',
+  enforce_pairing_token: '0',
+  server_pairing_token: '',
   gemini_api_key: '',
   gemini_model: 'gemini-2.5-flash',
   bot_greeting:
     'أهلاً بكِ يا غالية 🌸 أرسلي لي صورة أو رابط المنتج من شي إن (أو أي منتج منزلي أو تجميل) مع المقاس المطلوب، وسأحسب لكِ السعر النهائي بالريال السعودي واليمني فوراً.',
 };
+
+export const ALLOWED_SETTING_KEYS = new Set(Object.keys(DEFAULT_SETTINGS));
 
 const insertSettingStmt = db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)');
 for (const [k, v] of Object.entries(DEFAULT_SETTINGS)) {
@@ -269,12 +275,48 @@ export function getSettings() {
   return map;
 }
 
-export function updateSettings(updates) {
+/**
+ * P4-2: Safe settings view for GET /api/settings — NEVER exposes raw secret keys!
+ */
+export function getPublicSettings() {
+  const raw = getSettings();
+  const pub = { ...raw };
+  for (const key of SECRET_SETTING_KEYS) {
+    pub[key] = '';
+  }
+  pub.has_gemini_key = Boolean(raw.gemini_api_key && raw.gemini_api_key.trim().length > 0);
+  pub.has_whatsapp_cloud_token = Boolean(raw.whatsapp_cloud_token && raw.whatsapp_cloud_token.trim().length > 0);
+  pub.has_whatsapp_cloud_verify_token = Boolean(
+    raw.whatsapp_cloud_verify_token && raw.whatsapp_cloud_verify_token.trim().length > 0
+  );
+  pub.has_whatsapp_app_secret = Boolean(raw.whatsapp_app_secret && raw.whatsapp_app_secret.trim().length > 0);
+  pub.has_server_pairing_token = Boolean(raw.server_pairing_token && raw.server_pairing_token.trim().length > 0);
+  return pub;
+}
+
+export function updateSettings(updates = {}, opts = {}) {
+  const allowInternalSecrets = Boolean(opts.internal);
   const stmt = db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value');
-  for (const [k, v] of Object.entries(updates)) {
-    if (v !== undefined && v !== null) {
-      stmt.run(k, String(v));
+  for (const [k, v] of Object.entries(updates || {})) {
+    if (v === undefined || v === null) continue;
+    // Allow explicit secret clearing flags like clear_gemini_api_key: true
+    if (k.startsWith('clear_') && v === true) {
+      const secretKey = k.slice('clear_'.length);
+      if (SECRET_SETTING_KEYS.has(secretKey)) {
+        stmt.run(secretKey, '');
+      }
+      continue;
     }
+    // P4-2: Accept ONLY known allowlisted setting keys!
+    if (!ALLOWED_SETTING_KEYS.has(k)) continue;
+    // Prevent external PUT /api/settings from clobbering server_pairing_token directly (use dedicated security routes)
+    if (k === 'server_pairing_token' && !allowInternalSecrets) continue;
+    const strVal = String(v);
+    // Preserve stored secret when UI submits blank redacted field unless clear_<key> was sent
+    if (SECRET_SETTING_KEYS.has(k) && strVal.trim() === '' && !allowInternalSecrets) {
+      continue;
+    }
+    stmt.run(k, strVal);
   }
   return getSettings();
 }

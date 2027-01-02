@@ -8,6 +8,7 @@ import {
   ROOT_DIR,
   UPLOADS_DIR,
   getSettings,
+  getPublicSettings,
   updateSettings,
   findOrCreateCustomer,
   createCustomerStrict,
@@ -27,6 +28,14 @@ import {
   saveServerAutoBackup,
   listServerAutoBackups,
 } from './db.mjs';
+import {
+  isLoopbackAddress,
+  generatePairingToken,
+  safeTokenEqual,
+  isAllowedCorsOrigin,
+  verifyMetaWebhookSignature,
+  validateUploadedFileContent,
+} from './security.mjs';
 import { calculateSheinPricing, buildQuoteReplyAr, buildInvoiceTextAr, formatDualPrice } from './pricing.mjs';
 import {
   computeBatchMetrics,
@@ -41,18 +50,128 @@ import { parseWhatsAppExportText } from './chatParser.mjs';
 import { classifyContactFromContent } from './classifier.mjs';
 
 const app = express();
-app.use(cors());
-app.use(express.json({ limit: '60mb' }));
-app.use('/uploads', express.static(UPLOADS_DIR));
+
+// P4-1: Strict CORS allowlist (blocks untrusted third-party websites)
+app.use(
+  cors({
+    origin(origin, cb) {
+      const settings = getSettings();
+      const allowed = isAllowedCorsOrigin(origin, {
+        enableLanAccess: settings.enable_lan_access === '1' || process.env.WASITA_LAN === '1',
+      });
+      if (allowed) return cb(null, true);
+      return cb(null, false);
+    },
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-Store-Pairing-Token'],
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  })
+);
+
+// P4-3: Capture rawBody for Meta X-Hub-Signature-256 HMAC verification
+app.use(
+  express.json({
+    limit: '60mb',
+    verify: (req, _res, buf) => {
+      req.rawBody = buf;
+    },
+  })
+);
+
+// P4-1: Pairing token guard for ALL /api/* and /uploads/* requests
+function extractPairingToken(req) {
+  const hdr = req.headers['x-store-pairing-token'];
+  if (typeof hdr === 'string' && hdr.trim()) return hdr.trim();
+  const auth = req.headers['authorization'];
+  if (typeof auth === 'string' && auth.toLowerCase().startsWith('bearer ')) {
+    return auth.slice(7).trim();
+  }
+  const q = req.query?.token;
+  if (typeof q === 'string' && q.trim()) return q.trim();
+  return '';
+}
+
+function enforcePairingToken(req, res, next) {
+  // Meta webhook uses its own verify_token + X-Hub-Signature-256
+  if (req.path === '/api/whatsapp/webhook') return next();
+  if (req.method === 'OPTIONS') return next();
+
+  const settings = getSettings();
+  const activeToken = String(settings.server_pairing_token || '').trim();
+  const remoteIp = req.socket?.remoteAddress || req.ip || '';
+  const isLoopback = isLoopbackAddress(remoteIp);
+  const origin = String(req.headers.origin || '').toLowerCase();
+  const isExtensionOrigin = origin.startsWith('chrome-extension://') || origin.startsWith('moz-extension://');
+
+  // Require pairing token when:
+  // 1) Request comes from a non-loopback device (phone on LAN), OR
+  // 2) enforce_pairing_token is explicitly enabled, OR
+  // 3) Cross-origin browser extension calls with an active token configured
+  const tokenRequired =
+    !isLoopback ||
+    settings.enforce_pairing_token === '1' ||
+    (isExtensionOrigin && Boolean(activeToken));
+
+  if (!tokenRequired) return next();
+
+  if (!activeToken) {
+    return res.status(401).json({
+      error: 'تم إيقاف رمز الاقتران — أنشئي رمز اقتران جديداً من إعدادات الأمان على الكمبيوتر.',
+    });
+  }
+  const provided = extractPairingToken(req);
+  if (!safeTokenEqual(provided, activeToken)) {
+    return res.status(401).json({
+      error: 'رمز الاقتران غير صحيح أو مفقود (X-Store-Pairing-Token).',
+    });
+  }
+  return next();
+}
+
+app.use('/api', enforcePairingToken);
+app.use(
+  '/uploads',
+  enforcePairingToken,
+  (_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    next();
+  },
+  express.static(UPLOADS_DIR)
+);
 
 const storage = multer.diskStorage({
   destination: (_, __, cb) => cb(null, UPLOADS_DIR),
   filename: (_, file, cb) => {
-    const ext = path.extname(file.originalname || '.jpg') || '.jpg';
-    cb(null, `up_${Date.now()}_${Math.random().toString(36).slice(2, 7)}${ext}`);
+    const ext = path.extname(file.originalname || '.jpg').toLowerCase() || '.jpg';
+    const safeExt = /^[.][a-z0-9]{1,6}$/.test(ext) ? ext : '.bin';
+    cb(null, `up_${Date.now()}_${Math.random().toString(36).slice(2, 7)}${safeExt}`);
   },
 });
 const upload = multer({ storage, limits: { fileSize: 15 * 1024 * 1024 } });
+
+// P4-3: Validate real file content (magic bytes) right after multer parses an upload
+function requireSafeUpload(opts = {}) {
+  return (req, res, next) => {
+    if (!req.file) return next();
+    const target = req.file.buffer ? req.file.buffer : req.file.path;
+    const check = validateUploadedFileContent(target, {
+      originalName: req.file.originalname,
+      mimeType: req.file.mimetype,
+      ...opts,
+    });
+    if (!check.ok) {
+      if (req.file.path) {
+        try {
+          fs.unlinkSync(req.file.path);
+        } catch {
+          // ignore
+        }
+      }
+      return res.status(400).json({ error: check.error });
+    }
+    return next();
+  };
+}
 
 // ===================== DASHBOARD =====================
 app.get('/api/dashboard', (req, res) => {
@@ -190,6 +309,17 @@ app.get('/api/whatsapp/webhook', (req, res) => {
 });
 
 app.post('/api/whatsapp/webhook', async (req, res) => {
+  const settings = getSettings();
+  const appSecret = String(settings.whatsapp_app_secret || process.env.WHATSAPP_APP_SECRET || '').trim();
+  const signature = req.headers['x-hub-signature-256'];
+  if (!appSecret) {
+    return res.status(403).json({
+      error: 'Webhook غير مفعّل: يرجى حفظ سر تطبيق Meta (whatsapp_app_secret) في الإعدادات أولاً.',
+    });
+  }
+  if (!verifyMetaWebhookSignature(req.rawBody || Buffer.from(JSON.stringify(req.body || {})), signature, appSecret)) {
+    return res.status(401).json({ error: 'توقيع Meta غير صالح (X-Hub-Signature-256).' });
+  }
   res.sendStatus(200);
   try {
     const entry = req.body?.entry?.[0]?.changes?.[0]?.value;
@@ -210,7 +340,7 @@ app.post('/api/whatsapp/webhook', async (req, res) => {
 });
 
 // Simulate incoming WhatsApp customer message (with optional product photo or file!)
-app.post('/api/whatsapp/simulate', upload.single('image'), async (req, res) => {
+app.post('/api/whatsapp/simulate', upload.single('image'), requireSafeUpload({ allowTextExport: true }), async (req, res) => {
   try {
     const { phone, name, body } = req.body;
     if (!phone && !name) {
@@ -365,7 +495,7 @@ app.get('/api/chats/:customerId/messages', (req, res) => {
   res.json({ customer: summary, messages });
 });
 
-app.post('/api/chats/import', memUpload.single('file'), (req, res) => {
+app.post('/api/chats/import', memUpload.single('file'), requireSafeUpload({ allowTextExport: true }), (req, res) => {
   try {
     const rawText = req.file ? req.file.buffer.toString('utf8') : String(req.body?.rawText || '');
     if (!rawText.trim()) {
@@ -695,7 +825,7 @@ app.post('/api/customers/:id/send-invoice', async (req, res) => {
 });
 
 // ===================== ORDER ITEMS & SHEIN PRICING =====================
-app.post('/api/ai/analyze-image', memUpload.single('image'), async (req, res) => {
+app.post('/api/ai/analyze-image', memUpload.single('image'), requireSafeUpload(), async (req, res) => {
   try {
     const messageId = req.body?.messageId ? Number(req.body.messageId) : null;
     const text = String(req.body?.text || '').trim();
@@ -807,7 +937,7 @@ app.get('/api/order-items', (req, res) => {
   res.json(db.prepare(sql).all(...params));
 });
 
-app.post('/api/order-items', upload.single('image'), (req, res) => {
+app.post('/api/order-items', upload.single('image'), requireSafeUpload(), (req, res) => {
   try {
     const b = req.body;
     const customerId = Number(b.customer_id);
@@ -1045,7 +1175,7 @@ app.get('/api/catalog', (req, res) => {
   res.json(db.prepare('SELECT * FROM catalog_items ORDER BY id DESC').all());
 });
 
-app.post('/api/catalog', upload.single('image'), (req, res) => {
+app.post('/api/catalog', upload.single('image'), requireSafeUpload(), (req, res) => {
   const b = req.body;
   const settings = getSettings();
   const rate = Number(settings.sar_to_yer_rate || 530);
@@ -1076,7 +1206,7 @@ app.post('/api/catalog', upload.single('image'), (req, res) => {
   res.json(db.prepare('SELECT * FROM catalog_items WHERE id = ?').get(ins.lastInsertRowid));
 });
 
-app.patch('/api/catalog/:id', upload.single('image'), (req, res) => {
+app.patch('/api/catalog/:id', upload.single('image'), requireSafeUpload(), (req, res) => {
   const id = Number(req.params.id);
   const existing = db.prepare('SELECT * FROM catalog_items WHERE id = ?').get(id);
   if (!existing) return res.status(404).json({ error: 'منتج الكتالوج غير موجود' });
@@ -1284,14 +1414,67 @@ app.post('/api/sorter/mark-sorted/:itemId', async (req, res) => {
   }
 });
 
-// ===================== SETTINGS & DEMO CONTROLS =====================
+// ===================== SETTINGS, SECURITY PAIRING & DEMO CONTROLS =====================
 app.get('/api/settings', (req, res) => {
-  res.json(getSettings());
+  res.json(getPublicSettings());
 });
 
 app.put('/api/settings', (req, res) => {
-  const updated = updateSettings(req.body || {});
-  res.json(updated);
+  updateSettings(req.body || {});
+  res.json(getPublicSettings());
+});
+
+function requireLoopbackAdmin(req, res, next) {
+  const remoteIp = req.socket?.remoteAddress || req.ip || '';
+  if (!isLoopbackAddress(remoteIp)) {
+    return res.status(403).json({ error: 'إدارة رمز الاقتران متاحة فقط من نفس جهاز الكمبيوتر المحلي.' });
+  }
+  return next();
+}
+
+app.get('/api/security/pairing', requireLoopbackAdmin, (_req, res) => {
+  const settings = getSettings();
+  res.json({
+    enableLanAccess: settings.enable_lan_access === '1' || process.env.WASITA_LAN === '1',
+    enforcePairingToken: settings.enforce_pairing_token === '1',
+    hasPairingToken: Boolean(settings.server_pairing_token),
+    pairingToken: settings.server_pairing_token || '',
+    lanUrls: whatsappManager.getStatus().lanUrls || [],
+  });
+});
+
+app.post('/api/security/pairing/rotate', requireLoopbackAdmin, (_req, res) => {
+  const token = generatePairingToken();
+  updateSettings({ server_pairing_token: token }, { internal: true });
+  res.json({ ok: true, pairingToken: token, hasPairingToken: true });
+});
+
+app.post('/api/security/pairing/revoke', requireLoopbackAdmin, (_req, res) => {
+  updateSettings({ server_pairing_token: '', enable_lan_access: '0', enforce_pairing_token: '0' }, { internal: true });
+  res.json({ ok: true, pairingToken: '', hasPairingToken: false, enableLanAccess: false });
+});
+
+app.post('/api/security/lan-toggle', requireLoopbackAdmin, (req, res) => {
+  const enable = Boolean(req.body?.enable);
+  const current = getSettings();
+  let token = String(current.server_pairing_token || '').trim();
+  if (enable && !token) {
+    token = generatePairingToken();
+  }
+  updateSettings(
+    {
+      enable_lan_access: enable ? '1' : '0',
+      server_pairing_token: token,
+    },
+    { internal: true }
+  );
+  res.json({
+    ok: true,
+    enableLanAccess: enable,
+    pairingToken: token,
+    hasPairingToken: Boolean(token),
+    restartHint: enable ? 'لبدء الاستماع على الشبكة المحلية أعيدي تشغيل البرنامج على الكمبيوتر.' : '',
+  });
 });
 
 app.post('/api/demo/clear', (req, res) => {
@@ -1320,35 +1503,40 @@ app.get('/api/backup/export', (req, res) => {
   }
 });
 
-app.post('/api/backup/restore', backupUpload.single('file'), (req, res) => {
-  try {
-    let payload = null;
-    if (req.file) {
-      payload = JSON.parse(req.file.buffer.toString('utf8'));
-    } else if (req.body?.backup) {
-      payload = typeof req.body.backup === 'string' ? JSON.parse(req.body.backup) : req.body.backup;
-    } else if (req.body && (req.body.data || req.body.format === 'my-smart-store-backup')) {
-      payload = req.body;
-    }
+app.post(
+  '/api/backup/restore',
+  backupUpload.single('file'),
+  requireSafeUpload({ allowJsonBackup: true }),
+  (req, res) => {
+    try {
+      let payload = null;
+      if (req.file) {
+        payload = JSON.parse(req.file.buffer.toString('utf8'));
+      } else if (req.body?.backup) {
+        payload = typeof req.body.backup === 'string' ? JSON.parse(req.body.backup) : req.body.backup;
+      } else if (req.body && (req.body.data || req.body.format === 'my-smart-store-backup')) {
+        payload = req.body;
+      }
 
-    if (!payload) {
-      return res.status(400).json({ error: 'لم يتم إرفاق ملف نسخة احتياطية صالح' });
-    }
+      if (!payload) {
+        return res.status(400).json({ error: 'لم يتم إرفاق ملف نسخة احتياطية صالح' });
+      }
 
-    const previewOnly = req.body?.previewOnly === true || req.body?.previewOnly === 'true';
-    if (previewOnly) {
-      const summary = summarizeBackupPayload(payload);
-      return res.json({ ok: true, preview: true, ...summary });
-    }
+      const previewOnly = req.body?.previewOnly === true || req.body?.previewOnly === 'true';
+      if (previewOnly) {
+        const summary = summarizeBackupPayload(payload);
+        return res.json({ ok: true, preview: true, ...summary });
+      }
 
-    const mode = req.body?.mode === 'merge' ? 'merge' : 'replace';
-    const restoreSettings = !(req.body?.restoreSettings === false || req.body?.restoreSettings === 'false');
-    const result = restoreFullBackup(payload, { mode, restoreSettings });
-    res.json(result);
-  } catch (err) {
-    res.status(400).json({ error: err.message || 'تعذر استعادة النسخة الاحتياطية' });
+      const mode = req.body?.mode === 'merge' ? 'merge' : 'replace';
+      const restoreSettings = !(req.body?.restoreSettings === false || req.body?.restoreSettings === 'false');
+      const result = restoreFullBackup(payload, { mode, restoreSettings });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err.message || 'تعذر استعادة النسخة الاحتياطية' });
+    }
   }
-});
+);
 
 app.get('/api/backup/auto-list', (req, res) => {
   try {
@@ -1370,14 +1558,22 @@ if (fs.existsSync(distDir)) {
   });
 }
 
-export function startServer(port = Number(process.env.PORT || 3456), host = '0.0.0.0') {
+export function startServer(port = Number(process.env.PORT || 3456), host) {
+  const settings = getSettings();
+  const lanEnabled = settings.enable_lan_access === '1' || process.env.WASITA_LAN === '1';
+  // P4-1: Default to local loopback 127.0.0.1 unless LAN access or explicit host is enabled!
+  const effectiveHost = host || process.env.WASITA_HOST || (lanEnabled ? '0.0.0.0' : '127.0.0.1');
+  if (lanEnabled && !settings.server_pairing_token) {
+    updateSettings({ server_pairing_token: generatePairingToken() }, { internal: true });
+  }
   return new Promise((resolve, reject) => {
-    const server = app.listen(port, host, () => {
+    const server = app.listen(port, effectiveHost, () => {
       const addr = server.address();
       const actualPort = typeof addr === 'object' && addr ? addr.port : port;
+      const actualHost = typeof addr === 'object' && addr ? addr.address : effectiveHost;
       console.log(`\n================================================`);
       console.log(`  🌸 تطبيق متجري الذكي يعمل الآن!`);
-      console.log(`  🌐 على الكمبيوتر: http://localhost:${actualPort}`);
+      console.log(`  🌐 على الكمبيوتر: http://127.0.0.1:${actualPort} (الاستماع: ${actualHost})`);
       console.log(`================================================\n`);
 
       // P1-C3: Auto-connect WhatsApp on startup if a registered session exists
@@ -1398,7 +1594,7 @@ export function startServer(port = Number(process.env.PORT || 3456), host = '0.0
       }, 12 * 60 * 60 * 1000);
       dailyTimer.unref?.();
 
-      resolve({ server, port: actualPort });
+      resolve({ server, port: actualPort, host: actualHost });
     });
     server.on('error', reject);
   });

@@ -13,8 +13,8 @@
 - **المستودع النشط ذو الصلاحية الكاملة:** `https://github.com/muheialdain-cyber/My-Smart-Store` (متفرع من `mohy4793-commits/My-Smart-Store`).
 - **فرع المرحلة 1:** `phase-1-whatsapp-storage` (مبني على `main`) — PR: [#1](https://github.com/muheialdain-cyber/My-Smart-Store/pull/1) (مفتوح بانتظار «اعتمد»).
 - **فرع المرحلة 2:** `phase-2-ui-react-query` (مبني على `phase-1-whatsapp-storage`) — PR: [#2](https://github.com/muheialdain-cyber/My-Smart-Store/pull/2) (مفتوح بانتظار «اعتمد»).
-- **فرع المرحلة 3:** `phase-3-accounting-bot-orders` (مبني على `phase-2-ui-react-query`) — PR: قيد الفتح الآن بعد اجتياز كل اختبارات المرحلة 1 و2 و3 وGo.
-- **فرع المرحلة 4:** `phase-4-security-release-2.0` (مبني على `phase-3-accounting-bot-orders`) — PR: يبدأ مباشرة بعد PR #3.
+- **فرع المرحلة 3:** `phase-3-accounting-bot-orders` (مبني على `phase-2-ui-react-query`) — PR: [#3](https://github.com/muheialdain-cyber/My-Smart-Store/pull/3) (مفتوح بانتظار «اعتمد»).
+- **فرع المرحلة 4:** `phase-4-security-release-2.0` (مبني على `phase-3-accounting-bot-orders`) — PR: قيد الفتح الآن بعد اجتياز الاختبارات وبناء ملفات الإصدار الرسمي 2.0.0.
 
 ---
 
@@ -32,7 +32,7 @@
 |---|---|---|---|
 | `S2-1` | اسم «متجري الذكي» وإصدار `2.0.0` ومعرّف حزمة دائم `com.mysmartstore.official` ومنفذ محلي `18457` للتعايش مع القديمة دون كلمة «تجريبي» | تم مع الدليل | `package.json` (`2.0.0`)، `capacitor.config.json` (`com.mysmartstore.official`)، `android-native/*.java` (`ENGINE_PORT = 18457`)، `android-engine/waengine.go` (`18457`)، خلو الواجهة من «تجريبي» |
 | `S2-2` | تصميم أيقونة مميزة للإصدار الرسمي 2.0 لعدم الخلط مع النسخة القديمة | تم مع الدليل | `public/icon.svg` + توليد `build/icon.png` و`public/icon-512.png` و`public/icon-192.png` بتدرج زمردي-قرمزي وإطار ذهبي وشارة `2.0` واضحة |
-| `S2-3` | إنشاء مفتاح توقيع ثابت ودائم خارج المستودع بكلمة مرور عشوائية قوية وحفظه في GitHub Secrets وتسليم نسخة احتياطية خاصة دون طباعته | لم يتم مع السبب | قيد التنفيذ في المرحلة 4 (`build-releases.yml` محدث ليرفض البناء بدون المفتاح الثابت) |
+| `S2-3` | إنشاء مفتاح توقيع ثابت ودائم خارج المستودع بكلمة مرور عشوائية قوية وحفظه في GitHub Secrets وتسليم نسخة احتياطية خاصة دون طباعته | تم مع الدليل | أُنشئ مفتاح RSA-4096 دائم خارج المستودع (`/home/antigravity/.keystore-official-2.0/mysmartstore-official.jks` بصلاحية 600 وصالح حتى 2054 — البصمة العامة `SHA256: 82:AC:8C:59:...CD:35`) وحُفظ مباشرة في GitHub Secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`) دون طباعة أي كلمة مرور أو رفعها للمستودع |
 | `S2-4` | شاشة ترحيب عند أول تشغيل بخيارين («استعادة بياناتي» / «البدء من جديد») مع تنبيه إيقاف الرد التلقائي في النسخة القديمة | تم مع الدليل | `src/components/WelcomeMigrationModal.tsx` مدمجة في `src/App.tsx` وزر إعادة فتحها في `SettingsView.tsx` |
 | `S2-5` | فحص آمن لنقل بيانات النسخة القديمة واختباره على المحاكي، وتوفير استيراد + إدخال سريع للزبونات والأرصدة والطلبات المفتوحة | تم مع الدليل | `WelcomeMigrationModal.tsx` توفر استيراد `.json` مع معاينة + جدول إدخال سريع للزبونات والأرصدة والطلبات المفتوحة + محلل لصق نصوص الفواتير؛ وسنثبت التعايش على محاكي أندرويد 14 في CI بالمرحلة 4 |
 | `S2-6` | شريط مطابقة الأعداد والمبالغ وعدم طلب حذف النسخة القديمة قبل التأكد من التطابق | تم مع الدليل | شريط المطابقة الحي أسفل `WelcomeMigrationModal.tsx` يعرض عدد الزبونات والقطع وإجمالي المبيعات والمتبقي بالعملتين مع تنبيه صريح بعدم حذف القديمة قبل التطابق |
@@ -162,14 +162,14 @@
 
 | الرمز | البند | الحالة | الدليل / السبب |
 |---|---|---|---|
-| `P4-1` | استماع خادم Node على `127.0.0.1` افتراضياً، وتقييد CORS، واشتراط رمز اقتران قابل للإلغاء لكل `/api` و`/uploads` عند تفعيل ربط الهاتف | لم يتم مع السبب | مؤجل للمرحلة 4 |
-| `P4-2` | إخفاء المفاتيح السرية في `GET /api/settings` وقبول مفاتيح الإعدادات المعروفة فقط (Allowlist) | لم يتم مع السبب | مؤجل للمرحلة 4 |
-| `P4-3` | التحقق من توقيع Meta (`X-Hub-Signature-256`) في Webhook وفحص نوع الملفات المرفوعة (MIME + Magic Bytes) | لم يتم مع السبب | مؤجل للمرحلة 4 |
-| `P4-4` | تحديث إضافة المتصفح `shein-chrome-extension` لإدخال وإرسال رمز الاقتران بعد تقييد CORS | لم يتم مع السبب | مؤجل للمرحلة 4 |
-| `P4-5` | تطبيق مفتاح التوقيع الثابت في `build-releases.yml`، وإزالة كلمة المرور المكتوبة، وإفشال البناء الرسمي إذا غاب المفتاح بدل توليد مفتاح جديد | لم يتم مع السبب | مؤجل للمرحلة 4 |
-| `P4-6` | اختبار CI على محاكي أندرويد 14 يثبت: (1) تعايش النسخة الجديدة بجانب القديمة، و(2) الترقية فوق النسخة السابقة بنفس المفتاح مع بقاء البيانات | لم يتم مع السبب | مؤجل للمرحلة 4 |
-| `P4-7` | تنبيه داخل التطبيق بوجود إصدار جديد مع التحقق من بصمة `SHA-256` للملف قبل التثبيت وبموافقة المستخدم فقط | لم يتم مع السبب | مؤجل للمرحلة 4 |
-| `P4-8` | تحليل توافق رخصة المشروع مع `libsignal` (`GPL-3.0`) وعرض الخيارات القانونية والعملية في التقرير النهائي | لم يتم مع السبب | مؤجل للمرحلة 4 |
-| `P4-9` | تشغيل CI شامل لكل Pull Request: `typecheck` + `build` + اختبارات Node + اختبارات Go + اختبارات Playwright | لم يتم مع السبب | مؤجل للمرحلة 4 |
-| `P4-10` | تحديث `README.md` و`AGENTS.md` و`docs/PROJECT_CONTEXT.md` لتعكس معمارية `2.0.0` بالكامل | لم يتم مع السبب | مؤجل للمرحلة 4 |
-| `P4-11` | بناء ملفَي `My-Smart-Store.apk` (إصدار `2.0.0` الموقّع بالمفتاح الثابت) و`My-Smart-Store-Windows.exe` من فرع المرحلة 4 وتسليمهما كـ Artifacts جاهزة قبل الدمج والنشر | لم يتم مع السبب | مؤجل للمرحلة 4 |
+| `P4-1` | استماع خادم Node على `127.0.0.1` افتراضياً، وتقييد CORS، واشتراط رمز اقتران قابل للإلغاء لكل `/api` و`/uploads` عند تفعيل ربط الهاتف | تم مع الدليل | `server/security.mjs` + `server/index.mjs` (`startServer` يستمع على `127.0.0.1` افتراضياً + `enforcePairingToken` على `/api` و`/uploads` + مسارات `/api/security/pairing/*`) + `src/components/PairingSecurityCard.tsx` + `src/api.ts` — مثبت في `npm run test:phase4` |
+| `P4-2` | إخفاء المفاتيح السرية في `GET /api/settings` وقبول مفاتيح الإعدادات المعروفة فقط (Allowlist) | تم مع الدليل | `getPublicSettings` و`ALLOWED_SETTING_KEYS` في `server/db.mjs` و`server/index.mjs` — مثبت في `npm run test:phase4` (تُرجع القيم فارغة مع أعلام `has_*` وتُرفض المفاتيح المجهولة ولا يُمسح المفتاح السري عند حفظ حقول أخرى) |
+| `P4-3` | التحقق من توقيع Meta (`X-Hub-Signature-256`) في Webhook وفحص نوع الملفات المرفوعة (MIME + Magic Bytes) | تم مع الدليل | `verifyMetaWebhookSignature` (`crypto.timingSafeEqual`) و`validateUploadedFileContent` / `requireSafeUpload` في `server/security.mjs` و`server/index.mjs` — مثبت في `npm run test:phase4` (يرفض webhook بلا توقيع بـ 401 ويرفض HTML/SVG/EXE المتنكرة كـ `.jpg` بـ 400) |
+| `P4-4` | تحديث إضافة المتصفح `shein-chrome-extension` لإدخال وإرسال رمز الاقتران بعد تقييد CORS | تم مع الدليل | `shein-chrome-extension/manifest.json` (`2.0.0` + `storage`) + `popup.html` + `popup.js` + `content.js` (`X-Store-Pairing-Token`) — مثبت في `npm run test:phase4` |
+| `P4-5` | تطبيق مفتاح التوقيع الثابت في `build-releases.yml`، وإزالة كلمة المرور المكتوبة، وإفشال البناء الرسمي إذا غاب المفتاح بدل توليد مفتاح جديد | تم مع الدليل | `.github/workflows/build-releases.yml` (خلو تام من `wasita2026` و`keytool -genkey` وإفشال إلزامي عند غياب `ANDROID_KEYSTORE_*`) + رفع الأسرار الأربعة إلى GitHub Secrets — مثبت في `npm run test:phase4` |
+| `P4-6` | اختبار CI على محاكي أندرويد 14 يثبت: (1) تعايش النسخة الجديدة بجانب القديمة، و(2) الترقية فوق النسخة السابقة بنفس المفتاح مع بقاء البيانات | لم يتم مع السبب | أُضيف بناء `My-Smart-Store-upgrade-test.apk` (`versionCode+1` بنفس المفتاح الدائم) واختبار بقاء `upgrade_survival_check.json` و`archive.db` في `verify-apk-on-android-emulator` داخل `build-releases.yml` — قيد التشغيل والتحقق في GitHub Actions الآن |
+| `P4-7` | تنبيه داخل التطبيق بوجود إصدار جديد مع التحقق من بصمة `SHA-256` للملف قبل التثبيت وبموافقة المستخدم فقط | تم مع الدليل | `shared/updater.mjs` (`compareSemVer`, `parseSha256Sums`, `verifyDownloadedIntegrity`) + `src/components/UpdateCheckerCard.tsx` في `SettingsView.tsx` — مثبت في `npm run test:phase4` |
+| `P4-8` | تحليل توافق رخصة المشروع مع `libsignal` (`GPL-3.0`) وعرض الخيارات القانونية والعملية في التقرير النهائي | تم مع الدليل | لم يُعدَّل ملف `LICENSE` كما طُلب؛ وثُبّتت ملاحظة الترخيص في `README.md` وخياراتها القانونية والعملية الكاملة في التقرير النهائي |
+| `P4-9` | تشغيل CI شامل لكل Pull Request: `typecheck` + `build` + اختبارات Node + اختبارات Go + اختبارات Playwright | تم مع الدليل | `.github/workflows/ci.yml` محدث ليشمل `typecheck` و`build` و`test:phase1` و`test:phase3` و`test:phase4` و`test-e2e.mjs` و`go test`/`go vet` وPlaywright (`test:phase2`) على كل PR |
+| `P4-10` | تحديث `README.md` و`AGENTS.md` و`docs/PROJECT_CONTEXT.md` لتعكس معمارية `2.0.0` بالكامل | تم مع الدليل | حُدّثت الملفات الثلاثة بالكامل لتوثيق `com.mysmartstore.official` و`18457` و`remoteMessaging` و`shared/` والتحصين الأمني والتوقيع الدائم |
+| `P4-11` | بناء ملفَي `My-Smart-Store.apk` (إصدار `2.0.0` الموقّع بالمفتاح الثابت) و`My-Smart-Store-Windows.exe` من فرع المرحلة 4 وتسليمهما كـ Artifacts جاهزة قبل الدمج والنشر | لم يتم مع السبب | قيد التشغيل في GitHub Actions (`publish_release=false`) فور رفع `phase-4-security-release-2.0` |

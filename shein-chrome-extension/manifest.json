@@ -1,10 +1,14 @@
 {
   "manifest_version": 3,
   "name": "متجري الذكي — جلب السعر الأحمر من شي إن",
-  "version": "1.0.0",
-  "description": "زر سريع يظهر في صفحات منتجات شي إن لالتقاط السعر الأحمر وكود SKU والصورة وإرسالها مباشرة لتطبيق متجري الذكي.",
-  "permissions": ["activeTab"],
-  "host_permissions": ["http://localhost:3456/*"],
+  "version": "2.0.0",
+  "description": "زر سريع في صفحات منتجات شي إن لالتقاط السعر الأحمر وكود SKU والصورة وإرسالها بأمان إلى تطبيق متجري الذكي عبر رمز الاقتران.",
+  "permissions": ["activeTab", "storage"],
+  "host_permissions": ["http://localhost:3456/*", "http://127.0.0.1:3456/*"],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "إعدادات متجري الذكي"
+  },
   "content_scripts": [
     {
       "matches": ["*://*.shein.com/*"],

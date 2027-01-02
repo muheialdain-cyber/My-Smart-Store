@@ -194,15 +194,16 @@ jobs:
              "$JAVA_DIR/"
           ls -la "$JAVA_DIR"
 
-      - name: Sign & build Release APK (permanent keystore configured in Phase 4)
+      - name: Sign & build Official Release APK + Same-Key Upgrade Verification APK
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          RUN_NUM: ${{ github.run_number }}
         run: |
           if [ -z "$KEYSTORE_B64" ] || [ -z "$KEYSTORE_PASS" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASS" ]; then
-            echo "::error::Missing permanent Android signing secrets (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD)."
+            echo "::error::Missing permanent Android signing secrets (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD). Refusing to build official release with an ephemeral key."
             exit 1
           fi
           printf '%s' "$KEYSTORE_B64" | base64 --decode > android/app/release.keystore
@@ -215,21 +216,48 @@ jobs:
             -Pandroid.injected.signing.store.password="$KEYSTORE_PASS" \
             -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
             -Pandroid.injected.signing.key.password="$KEY_PASS"
-          rm -f app/release.keystore
 
           APK_PATH=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
           cp "$APK_PATH" ../My-Smart-Store.apk
-          ls -lh ../My-Smart-Store.apk
 
+          # P4-6: Build a second APK (versionCode + 1) signed with the EXACT same permanent keystore
+          # solely for the Android 14 emulator in-place upgrade & data preservation proof!
+          NEXT_VER_CODE=$((20000 + ${RUN_NUM:-1} + 1))
+          GRADLE_FILE="app/build.gradle" NEXT_CODE="$NEXT_VER_CODE" node -e '
+            const fs = require("fs");
+            let g = fs.readFileSync(process.env.GRADLE_FILE, "utf8");
+            g = g.replace(/versionCode\s+\d+/, "versionCode " + process.env.NEXT_CODE);
+            g = g.replace(/versionName\s+"[^"]+"/, "versionName \"2.0.1\"");
+            fs.writeFileSync(process.env.GRADLE_FILE, g, "utf8");
+          '
+          ./gradlew assembleRelease \
+            -Pandroid.injected.signing.store.file="$(pwd)/app/release.keystore" \
+            -Pandroid.injected.signing.store.password="$KEYSTORE_PASS" \
+            -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
+            -Pandroid.injected.signing.key.password="$KEY_PASS"
+
+          UPGRADE_APK_PATH=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          cp "$UPGRADE_APK_PATH" ../My-Smart-Store-upgrade-test.apk
+          rm -f app/release.keystore
+          cd ..
+
+          ls -lh My-Smart-Store.apk My-Smart-Store-upgrade-test.apk
           BUILD_TOOLS=$(ls -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/build-tools/* | sort -V | tail -n 1)
-          "$BUILD_TOOLS/apksigner" verify --verbose ../My-Smart-Store.apk
-          "$BUILD_TOOLS/aapt2" dump badging ../My-Smart-Store.apk | head -n 30
+          "$BUILD_TOOLS/apksigner" verify --verbose My-Smart-Store.apk
+          "$BUILD_TOOLS/apksigner" verify --verbose My-Smart-Store-upgrade-test.apk
+          "$BUILD_TOOLS/aapt2" dump badging My-Smart-Store.apk | head -n 30
 
-      - name: Upload Android APK artifact
+      - name: Upload Official Android APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: android-apk
           path: My-Smart-Store.apk
+
+      - name: Upload Same-Key Upgrade Verification APK (CI internal)
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apk-upgrade-test
+          path: My-Smart-Store-upgrade-test.apk
 
   build-windows-exe:
     name: Build Windows Standalone EXE
@@ -264,7 +292,7 @@ jobs:
           path: release-dist/My-Smart-Store-Windows.exe
 
   verify-apk-on-android-emulator:
-    name: Live Test Official 2.0 APK on Android 14 Emulator
+    name: Live Test Official 2.0 APK + In-Place Upgrade Data Survival on Android 14
     needs: [build-android-apk]
     runs-on: ubuntu-latest
     steps:
@@ -274,13 +302,19 @@ jobs:
           name: android-apk
           path: apk-under-test
 
+      - name: Download Same-Key Upgrade Test APK
+        uses: actions/download-artifact@v4
+        with:
+          name: android-apk-upgrade-test
+          path: apk-under-test
+
       - name: Enable KVM for Android Emulator
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
 
-      - name: Install APK, Launch com.mysmartstore.official & Verify Protected Engine on Port 18457
+      - name: Install 2.0.0, Verify Port 18457 + Auth, Upgrade In-Place with Same Key & Verify Data Survives
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34
@@ -290,7 +324,7 @@ jobs:
           disable-animations: true
           script: |
             set -e
-            echo "=== 1. Installing Official 2.0 My-Smart-Store.apk on Android 14 ==="
+            echo "=== 1. Installing Official 2.0.0 My-Smart-Store.apk on Android 14 ==="
             adb install -r apk-under-test/My-Smart-Store.apk
             adb logcat -c
 
@@ -326,14 +360,38 @@ jobs:
             echo "=== 5. Testing Authenticated WhatsApp Handshake (/wa/connect) Inside Android 14 ==="
             curl -sf -X POST -H "Authorization: Bearer $ENGINE_TOKEN" -H "Content-Type: application/json" -d '{}' http://127.0.0.1:18457/wa/connect | tee /tmp/wa_connect.json && echo "" && grep -q '"qr_ready"' /tmp/wa_connect.json
 
-            echo "=== 6. Checking App PID Alive + Clean Disconnect ==="
-            adb shell pidof com.mysmartstore.official
-            curl -sf -X POST -H "Authorization: Bearer $ENGINE_TOKEN" -H "Content-Type: application/json" -d '{"clearAuth":true}' http://127.0.0.1:18457/wa/disconnect && echo ""
-            echo "=== ALL LIVE ANDROID 14 EMULATOR CHECKS PASSED! ==="
+            echo "=== 6. Seeding Persistent User Data & Testing In-Place Upgrade with Same Key (P4-6) ==="
+            MARKER='{"customer":"سارة","total_sar":145.5,"verified":"persist_across_upgrade"}'
+            adb shell "printf '%s' '$MARKER' > /data/data/com.mysmartstore.official/files/upgrade_survival_check.json"
+            adb shell "test -f /data/data/com.mysmartstore.official/files/waengine/archive.db"
 
-  publish-release:
-    name: Publish Official GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.publish_release == 'true'
+            V1=$(adb shell dumpsys package com.mysmartstore.official | grep -m1 "versionName=" | tr -d '\r')
+            echo "Before upgrade: $V1"
+
+            adb install -r apk-under-test/My-Smart-Store-upgrade-test.apk
+            adb shell am start -W -n com.mysmartstore.official/.MainActivity
+            sleep 5
+            adb shell pidof com.mysmartstore.official
+
+            V2=$(adb shell dumpsys package com.mysmartstore.official | grep -m1 "versionName=" | tr -d '\r')
+            echo "After in-place upgrade: $V2"
+            echo "$V2" | grep -q "2.0.1"
+
+            AFTER_MARKER=$(adb shell "cat /data/data/com.mysmartstore.official/files/upgrade_survival_check.json" | tr -d '\r\n')
+            if [ "$AFTER_MARKER" != "$MARKER" ]; then
+              echo "ERROR: App data did NOT survive in-place upgrade! Got: $AFTER_MARKER"
+              exit 1
+            fi
+            adb shell "test -f /data/data/com.mysmartstore.official/files/waengine/archive.db"
+            echo "In-place upgrade preserved user data & SQLite archive intact ✓"
+
+            echo "=== 7. Clean Disconnect ==="
+            NEW_TOKEN=$(adb shell "cat /data/data/com.mysmartstore.official/files/waengine/engine.token" | tr -d '\r\n')
+            curl -sf -X POST -H "Authorization: Bearer $NEW_TOKEN" -H "Content-Type: application/json" -d '{"clearAuth":true}' http://127.0.0.1:18457/wa/disconnect && echo ""
+            echo "=== ALL LIVE ANDROID 14 EMULATOR & UPGRADE CHECKS PASSED! ==="
+
+  bundle-checksums-and-release:
+    name: Generate SHA256SUMS Artifact & Publish Release (Only on Tag or Approved Dispatch)
     needs: [build-android-apk, verify-apk-on-android-emulator, build-windows-exe]
     runs-on: ubuntu-latest
     steps:
@@ -355,7 +413,14 @@ jobs:
           sha256sum My-Smart-Store.apk My-Smart-Store-Windows.exe > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Upload SHA256SUMS Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-checksums
+          path: release-assets/SHA256SUMS.txt
+
       - name: Publish Official GitHub Release 2.0.0
+        if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.publish_release == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -369,6 +434,6 @@ jobs:
             release-assets/SHA256SUMS.txt \
             --title "متجري الذكي — الإصدار الرسمي ${TAG}" \
             --notes "الإصدار الرسمي لمتجري الذكي (${TAG}):
-          - تطبيق الأندرويد الرسمي: My-Smart-Store.apk (com.mysmartstore.official)
+          - تطبيق الأندرويد الرسمي: My-Smart-Store.apk (com.mysmartstore.official — موقّع بالمفتاح الدائم)
           - تطبيق الكمبيوتر لويندوز: My-Smart-Store-Windows.exe
           - ملف بصمات التحقق: SHA256SUMS.txt"

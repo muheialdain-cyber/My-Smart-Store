@@ -22,7 +22,17 @@ import {
   X,
 } from 'lucide-react';
 import { AutoBackupEntry, SettingsMap, WhatsAppStatus } from '../types';
-import { apiFetch, getServerUrl, setServerUrl, isStaticPreviewMode, copyTextSafe, fmtSar, fmtYer } from '../api';
+import {
+  apiFetch,
+  getServerUrl,
+  setServerUrl,
+  getServerPairingToken,
+  setServerPairingToken,
+  isStaticPreviewMode,
+  copyTextSafe,
+  fmtSar,
+  fmtYer,
+} from '../api';
 import {
   isNativeAndroid,
   openInstalledWhatsApp,
@@ -33,6 +43,8 @@ import { shareOrDownloadFile } from '../storage/phoneSqlite';
 import { invalidateStoreQueries, queryClient } from '../queryClient';
 import { formatLocalDateTimeDisplay } from '../utils/dateTime';
 import PageRefreshBar from './PageRefreshBar';
+import PairingSecurityCard from './PairingSecurityCard';
+import UpdateCheckerCard from './UpdateCheckerCard';
 import { useToast } from './ToastProvider';
 
 interface Props {
@@ -61,6 +73,7 @@ export default function SettingsView({ onGlobalRefresh, onOpenMigrationWizard }:
   const [copiedLan, setCopiedLan] = useState(false);
 
   const [serverInput, setServerInput] = useState(getServerUrl());
+  const [pairingTokenInput, setPairingTokenInput] = useState(getServerPairingToken());
   const [showServerConfig, setShowServerConfig] = useState(Boolean(getServerUrl()));
   const [serverBusy, setServerBusy] = useState(false);
 
@@ -306,6 +319,7 @@ export default function SettingsView({ onGlobalRefresh, onOpenMigrationWizard }:
     if (serverBusy) return;
     setServerBusy(true);
     setServerUrl(serverInput);
+    setServerPairingToken(pairingTokenInput);
     try {
       await Promise.all([settingsQuery.refetch(), waQuery.refetch()]);
       invalidateStoreQueries();
@@ -316,7 +330,7 @@ export default function SettingsView({ onGlobalRefresh, onOpenMigrationWizard }:
       );
     } catch (err: any) {
       setServerUrl('');
-      notify('error', err.message || 'تعذر الاتصال بالرابط، تأكدي من صحته وتشغيل المتجر عليه.');
+      notify('error', err.message || 'تعذر الاتصال بالرابط، تأكدي من صحته ومن رمز الاقتران.');
     } finally {
       setServerBusy(false);
     }
@@ -801,6 +815,14 @@ export default function SettingsView({ onGlobalRefresh, onOpenMigrationWizard }:
                     onChange={(e) => setServerInput(e.target.value)}
                     className="flex-1 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-mono text-left"
                   />
+                  <input
+                    dir="ltr"
+                    type="password"
+                    placeholder="رمز الاقتران السري"
+                    value={pairingTokenInput}
+                    onChange={(e) => setPairingTokenInput(e.target.value)}
+                    className="sm:w-52 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-mono text-left"
+                  />
                   <button
                     type="submit"
                     disabled={serverBusy}
@@ -1246,6 +1268,12 @@ export default function SettingsView({ onGlobalRefresh, onOpenMigrationWizard }:
           </div>
         )}
       </div>
+
+      {/* P4-1: Desktop LAN & Revocable Pairing Token Security Card */}
+      <PairingSecurityCard />
+
+      {/* P4-7: In-App Official Update Checker with SHA-256 Verification */}
+      <UpdateCheckerCard />
     </div>
   );
 }

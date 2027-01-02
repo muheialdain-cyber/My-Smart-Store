@@ -1,13 +1,13 @@
-name: CI — Typecheck, Build & Syntax Verification
+name: CI — Full Typecheck, Build, Node, Go & Playwright Verification
 
 on:
   push:
-    branches: ["main"]
+    branches: ["main", "phase-*"]
   pull_request:
-    branches: ["main"]
 
 jobs:
-  verify:
+  verify-node-and-playwright:
+    name: Typecheck, Build, Node Suites (Phases 1-4 & E2E) & Playwright Mobile
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -20,22 +20,68 @@ jobs:
           cache: "npm"
 
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --allow-git=all --no-audit --no-fund
 
       - name: TypeScript typecheck
         run: npm run typecheck
 
-      - name: Check backend & script syntax
+      - name: Check backend & shared module syntax
         run: |
           node --check server/index.mjs
           node --check server/db.mjs
+          node --check server/security.mjs
           node --check server/pricing.mjs
           node --check server/shein.mjs
           node --check server/ai.mjs
           node --check server/whatsapp.mjs
           node --check server/chatParser.mjs
           node --check server/classifier.mjs
+          node --check shared/accounting.mjs
+          node --check shared/botNlu.mjs
+          node --check shared/updater.mjs
           node --check scripts/import-whatsapp-chat.mjs
 
       - name: Build production frontend
         run: npm run build
+
+      - name: Run Phase 1 TDD Suite (WhatsApp Stability, SQLite Storage, Backup)
+        run: npm run test:phase1
+
+      - name: Run Phase 3 TDD Suite (Accounting Parity, 58 Dialect Messages, Audit Logs, PNG Invoice)
+        run: npm run test:phase3
+
+      - name: Run Phase 4 Security TDD Suite (Loopback, Pairing Token, Redaction, Meta HMAC, Upload Magic Bytes, SHA-256 Updater)
+        run: npm run test:phase4
+
+      - name: Run E2E API Suite
+        run: |
+          TMPD=$(mktemp -d)
+          trap 'kill $SPID 2>/dev/null || true; rm -rf "$TMPD"' EXIT
+          PORT=3456 WASITA_DATA_DIR="$TMPD" WASITA_DISABLE_AUTO_CONNECT=1 GEMINI_API_KEY="" node server/index.mjs >/dev/null 2>&1 &
+          SPID=$!
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:3456/api/dashboard >/dev/null && break; sleep 0.2; done
+          TEST_BASE_URL=http://127.0.0.1:3456 node scripts/test-e2e.mjs
+
+      - name: Install Playwright Chromium & Run Phase 2 Mobile (390x844) Suite
+        run: |
+          npx playwright install chromium
+          npm run test:phase2
+
+  verify-go-android-engine:
+    name: Go Embedded whatsmeow Engine Tests & Vet
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go 1.26
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache: false
+
+      - name: Run Go tests & go vet
+        run: |
+          cd android-engine
+          CGO_ENABLED=1 go test -v -timeout 60s .
+          CGO_ENABLED=1 go vet ./...

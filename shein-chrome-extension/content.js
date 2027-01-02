@@ -53,6 +53,37 @@
     return { title, sku, url: location.href, imageUrl, redPrice, currency };
   }
 
+  function getStoredConfig() {
+    return new Promise((resolve) => {
+      if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+        chrome.storage.local.get(['serverUrl', 'pairingToken'], (res) => {
+          resolve({
+            serverUrl: (res.serverUrl || 'http://127.0.0.1:3456').replace(/\/+$/, ''),
+            pairingToken: (res.pairingToken || '').trim(),
+          });
+        });
+      } else {
+        resolve({ serverUrl: 'http://127.0.0.1:3456', pairingToken: '' });
+      }
+    });
+  }
+
+  function saveStoredToken(pairingToken) {
+    if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+      chrome.storage.local.set({ pairingToken });
+    }
+  }
+
+  async function sendCapture(serverUrl, pairingToken, data) {
+    const headers = { 'Content-Type': 'application/json' };
+    if (pairingToken) headers['X-Store-Pairing-Token'] = pairingToken;
+    return fetch(`${serverUrl}/api/shein/capture`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(data),
+    });
+  }
+
   btn.addEventListener('click', async () => {
     const data = extractFromPage();
     if (!data.redPrice) {
@@ -62,12 +93,25 @@
     }
     btn.textContent = '⏳ جاري الإرسال...';
     try {
-      const res = await fetch('http://localhost:3456/api/shein/capture', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(data),
-      });
+      let { serverUrl, pairingToken } = await getStoredConfig();
+      let res = await sendCapture(serverUrl, pairingToken, data);
+
+      if (res.status === 401) {
+        const entered = prompt('مطلوب رمز الاقتران (انسخيه من الإعدادات داخل برنامج متجري الذكي):');
+        if (!entered) {
+          alert('تم الإلغاء — يمكنك حفظ رمز الاقتران من أيقونة الإضافة في أعلى المتصفح.');
+          return;
+        }
+        pairingToken = entered.trim();
+        saveStoredToken(pairingToken);
+        res = await sendCapture(serverUrl, pairingToken, data);
+      }
+
       const json = await res.json();
+      if (!res.ok) {
+        alert(json?.error || 'تعذر الاتصال ببرنامج متجري الذكي — تأكدي من صحة رمز الاقتران.');
+        return;
+      }
       if (json.ok && json.pricing) {
         alert(
           `تم الحساب بنجاح!\nالسعر النهائي: ${json.pricing.unit_sell_sar} ر.س (${json.pricing.unit_sell_yer} ر.ي)\nتم نسخ الرد الجاهز للحافظة.`
@@ -77,7 +121,7 @@
         }
       }
     } catch {
-      alert('تأكدي أن تطبيق متجري الذكي يعمل على http://localhost:3456');
+      alert('تأكدي أن تطبيق متجري الذكي يعمل على الكمبيوتر (http://127.0.0.1:3456) وأن رمز الاقتران صحيح.');
     } finally {
       btn.textContent = '🌸 إرسال السعر الأحمر لـ متجري الذكي';
     }
