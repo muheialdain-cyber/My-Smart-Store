@@ -69,7 +69,17 @@ type inboxMessage struct {
 	MediaName     string   `json:"mediaName"`
 	MediaMime     string   `json:"mediaMime"`
 	IsHistory     bool     `json:"isHistory"`
+	BGReplied     bool     `json:"bgReplied,omitempty"`
+	NeedsHuman    bool     `json:"needsHuman,omitempty"`
 	Timestamp     int64    `json:"timestamp"`
+}
+
+type bgAutoReplyConfig struct {
+	BotMode        string   `json:"botMode"` // "auto" | "approve" | "manual"
+	StoreName      string   `json:"storeName"`
+	Greeting       string   `json:"greeting"`
+	MutedJIDs      []string `json:"mutedJids"`
+	SupplierPhones []string `json:"supplierPhones"`
 }
 
 type engineManager struct {
@@ -94,6 +104,9 @@ type engineManager struct {
 	lastError        string
 	nextSeq          int64
 	ackedSeq         int64
+	lastInboxPollMs  int64
+	bgConfig         bgAutoReplyConfig
+	bgLastReplyAt    map[string]int64
 	recentSentIDs    map[string]int64
 	lidToPN          map[string]string
 	nameCache        map[string]string
@@ -197,6 +210,7 @@ func StartServer(dataDir string, port int32, authToken string) string {
 		status:          "disconnected",
 		stopCh:          make(chan struct{}),
 		reconnectWakeCh: make(chan struct{}, 1),
+		bgLastReplyAt:   make(map[string]int64),
 		recentSentIDs:   make(map[string]int64),
 		lidToPN:         make(map[string]string),
 		nameCache:       make(map[string]string),
@@ -205,6 +219,7 @@ func StartServer(dataDir string, port int32, authToken string) string {
 	if err := m.initArchiveDB(); err != nil {
 		return fmt.Sprintf("init archive db failed: %v", err)
 	}
+	m.loadBGAutoReplyConfig()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/wa/health", m.withGuard(false, false, m.handleHealth))
@@ -214,6 +229,7 @@ func StartServer(dataDir string, port int32, authToken string) string {
 	mux.HandleFunc("/wa/connect", m.withGuard(true, false, m.handleConnectQR))
 	mux.HandleFunc("/wa/disconnect", m.withGuard(true, false, m.handleDisconnect))
 	mux.HandleFunc("/wa/send", m.withGuard(true, false, m.handleSend))
+	mux.HandleFunc("/wa/auto-reply-config", m.withGuard(true, false, m.handleAutoReplyConfig))
 	mux.HandleFunc("/wa/inbox", m.withGuard(true, false, m.handleInbox))
 	mux.HandleFunc("/wa/inbox/ack", m.withGuard(true, false, m.handleInboxAck))
 	mux.HandleFunc("/wa/media/", m.withGuard(true, true, m.handleMedia))
@@ -1269,6 +1285,12 @@ func (m *engineManager) handleEvent(evt any) {
 			isOwnerManual = true
 		}
 
+		bgReplied := false
+		bgNeedsHuman := false
+		if dir == "in" && !isOwnerManual && strings.TrimSpace(body) != "" {
+			bgReplied, bgNeedsHuman = m.maybeSendBackgroundAutoReply(cli, v.Info.Chat, phone, jidStr, name, body)
+		}
+
 		m.appendArchiveEvent(inboxMessage{
 			EventType:     "message",
 			MsgID:         v.Info.ID,
@@ -1283,6 +1305,8 @@ func (m *engineManager) handleEvent(evt any) {
 			MediaName:     mediaName,
 			MediaMime:     mediaMime,
 			IsHistory:     false,
+			BGReplied:     bgReplied,
+			NeedsHuman:    bgNeedsHuman,
 			Timestamp:     v.Info.Timestamp.UnixMilli(),
 		})
 
@@ -1868,6 +1892,10 @@ func (m *engineManager) handleInbox(w http.ResponseWriter, r *http.Request) {
 		limit = 200
 	}
 
+	m.mu.Lock()
+	m.lastInboxPollMs = time.Now().UnixMilli()
+	m.mu.Unlock()
+
 	m.archiveMu.Lock()
 	defer m.archiveMu.Unlock()
 
@@ -2011,3 +2039,198 @@ func (m *engineManager) handleMediaRestore(w http.ResponseWriter, r *http.Reques
 		"mediaUrl": fmt.Sprintf("http://127.0.0.1:%d/wa/media/%s", m.port, name),
 	})
 }
+
+func (m *engineManager) loadBGAutoReplyConfig() {
+	m.archiveMu.Lock()
+	defer m.archiveMu.Unlock()
+	if m.archiveDB == nil {
+		return
+	}
+	var raw string
+	if err := m.archiveDB.QueryRow("SELECT value FROM wa_meta WHERE key = 'bg_auto_reply_config'").Scan(&raw); err == nil && raw != "" {
+		var cfg bgAutoReplyConfig
+		if json.Unmarshal([]byte(raw), &cfg) == nil {
+			m.mu.Lock()
+			m.bgConfig = cfg
+			m.mu.Unlock()
+		}
+	}
+}
+
+func (m *engineManager) handleAutoReplyConfig(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		m.mu.Lock()
+		cfg := m.bgConfig
+		lastPoll := m.lastInboxPollMs
+		m.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":              true,
+			"config":          cfg,
+			"lastInboxPollMs": lastPoll,
+			"backgroundReady": cfg.BotMode == "auto",
+		})
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var cfg bgAutoReplyConfig
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256*1024)).Decode(&cfg); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid config payload"})
+		return
+	}
+	if cfg.BotMode != "auto" && cfg.BotMode != "approve" && cfg.BotMode != "manual" {
+		cfg.BotMode = "approve"
+	}
+	if strings.TrimSpace(cfg.StoreName) == "" {
+		cfg.StoreName = "متجري الذكي"
+	}
+
+	m.mu.Lock()
+	m.bgConfig = cfg
+	m.mu.Unlock()
+
+	if b, err := json.Marshal(cfg); err == nil {
+		m.archiveMu.Lock()
+		if m.archiveDB != nil {
+			_, _ = m.archiveDB.Exec(
+				"INSERT INTO wa_meta (key, value) VALUES ('bg_auto_reply_config', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+				string(b),
+			)
+		}
+		m.archiveMu.Unlock()
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":              true,
+		"backgroundReady": cfg.BotMode == "auto",
+	})
+}
+
+func normalizeArSimple(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	replacer := strings.NewReplacer(
+		"أ", "ا", "إ", "ا", "آ", "ا",
+		"ة", "ه", "ى", "ي", "ؤ", "و", "ئ", "ي",
+		"ـ", "",
+	)
+	return replacer.Replace(s)
+}
+
+func evaluateBackgroundAutoReplyText(cfg bgAutoReplyConfig, body string) (reply string, needsHuman bool) {
+	norm := normalizeArSimple(body)
+	if norm == "" {
+		return "", false
+	}
+	store := strings.TrimSpace(cfg.StoreName)
+	if store == "" {
+		store = "متجري الذكي"
+	}
+
+	// 1) Human handoff keywords -> stop bot & alert owner!
+	handoffKeys := []string{"كلميني", "اكلم الموظفه", "صاحبه المتجر", "حوليني", "شكوي", "مشكله في الطلب", "قطعه ناقصه", "وصلني غلط"}
+	for _, k := range handoffKeys {
+		if strings.Contains(norm, k) {
+			return fmt.Sprintf("أبشري يا غالية 🌸 تم تحويل محادثتك مباشرة إلى صاحبة *%s*، وأوقفنا الرد الآلي هنا لترد عليكِ بنفسها في أقرب وقت ✨", store), true
+		}
+	}
+
+	// 2) Negation / refusal -> acknowledge politely without confirming anything
+	negKeys := []string{"ما اريد", "مااريد", "مو حلو", "مش مناسب", "غالي", "كنسل", "الغي", "لا شكرا", "بطلت"}
+	for _, k := range negKeys {
+		if strings.Contains(norm, k) {
+			return fmt.Sprintf("ولا يهمك يا غالية 🌸 ما أضفنا أي شيء لسلتك. إذا حابة خيار آخر من *%s* أرسلي لنا بأي وقت ✨", store), false
+		}
+	}
+
+	// 3) Avoid mutating orders/balances while WebView DB is asleep — queue confirmations & balance lookups for WebView sync
+	skipKeys := []string{"اعتمد", "ضيفي", "سجلي", "احجزي", "اطلبي", "حسابي", "فاتورت", "كم علي", "المتبقي", "وين طلب", "حاله الطلب"}
+	for _, k := range skipKeys {
+		if strings.Contains(norm, k) {
+			return "", false
+		}
+	}
+
+	// 4) Safe greeting / first inquiry reply when screen is locked
+	greeting := strings.TrimSpace(cfg.Greeting)
+	if greeting == "" {
+		greeting = fmt.Sprintf("أهلاً بكِ يا غالية في *%s* 🌸 وصلت رسالتك وسيتم الرد عليكِ بالتسعير والتفاصيل خلال لحظات ✨", store)
+	}
+	return greeting, false
+}
+
+func (m *engineManager) maybeSendBackgroundAutoReply(cli *whatsmeow.Client, chatJID types.JID, phone, jidStr, name, body string) (bool, bool) {
+	if cli == nil || !cli.IsConnected() {
+		return false, false
+	}
+
+	nowMs := time.Now().UnixMilli()
+	m.mu.Lock()
+	cfg := m.bgConfig
+	lastPoll := m.lastInboxPollMs
+	if m.bgLastReplyAt == nil {
+		m.bgLastReplyAt = make(map[string]int64)
+	}
+	// Only fire native background auto-reply when botMode=="auto" AND WebView has been inactive >15s (screen locked / backgrounded)
+	if cfg.BotMode != "auto" || (lastPoll > 0 && nowMs-lastPoll < 15000) {
+		m.mu.Unlock()
+		return false, false
+	}
+	senderKey := jidStr
+	if senderKey == "" {
+		senderKey = phone
+	}
+	for _, mj := range cfg.MutedJIDs {
+		if mj != "" && (mj == jidStr || mj == phone) {
+			m.mu.Unlock()
+			return false, false
+		}
+	}
+	for _, sp := range cfg.SupplierPhones {
+		if sp != "" && sp == phone {
+			m.mu.Unlock()
+			return false, false
+		}
+	}
+	if prevTs, ok := m.bgLastReplyAt[senderKey]; ok && nowMs-prevTs < 10*60*1000 {
+		m.mu.Unlock()
+		return false, false
+	}
+	replyText, needsHuman := evaluateBackgroundAutoReplyText(cfg, body)
+	if replyText == "" {
+		m.mu.Unlock()
+		return false, false
+	}
+	m.bgLastReplyAt[senderKey] = nowMs
+	if needsHuman {
+		m.bgConfig.MutedJIDs = append(m.bgConfig.MutedJIDs, senderKey)
+	}
+	m.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	resp, err := cli.SendMessage(ctx, chatJID, &waE2E.Message{Conversation: proto.String(replyText)})
+	if err != nil {
+		return false, needsHuman
+	}
+
+	m.mu.Lock()
+	m.recentSentIDs[resp.ID] = time.Now().UnixMilli()
+	m.mu.Unlock()
+
+	m.appendArchiveEvent(inboxMessage{
+		EventType: "message",
+		MsgID:     resp.ID,
+		Direction: "out",
+		Phone:     phone,
+		JID:       jidStr,
+		Name:      name,
+		Body:      replyText,
+		MediaType: "text",
+		BGReplied: true,
+		Timestamp: time.Now().UnixMilli(),
+	})
+	return true, needsHuman
+}
+

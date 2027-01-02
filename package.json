@@ -16,6 +16,7 @@
     "test:e2e": "node scripts/test-e2e.mjs",
     "test:phase1": "node scripts/test-phase1.mjs",
     "test:phase2": "node scripts/test-phase2-playwright.mjs",
+    "test:phase3": "node scripts/test-phase3.mjs",
     "analyze:chat": "node scripts/import-whatsapp-chat.mjs",
     "sync": "powershell -ExecutionPolicy Bypass -File scripts/sync-to-github.ps1"
   },
@@ -31,6 +32,8 @@
     "cheerio": "^1.0.0",
     "cors": "^2.8.5",
     "express": "^4.21.2",
+    "fuse.js": "7.5.0",
+    "html-to-image": "2.3.105",
     "html5-qrcode": "^2.3.8",
     "lucide-react": "^0.475.0",
     "multer": "^1.4.5-lts.1",

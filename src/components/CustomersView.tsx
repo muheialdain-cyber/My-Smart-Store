@@ -1,5 +1,6 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
+import { toPng } from 'html-to-image';
 import {
   UserPlus,
   Plus,
@@ -15,7 +16,7 @@ import {
   Pencil,
   Share2,
 } from 'lucide-react';
-import { Customer, CatalogItem, OrderItem, Payment } from '../types';
+import { Customer, CatalogItem, OrderItem, Payment, SettingsMap } from '../types';
 import { apiFetch, fmtSar, fmtYer, STATUS_META, openWhatsAppDirect } from '../api';
 import { invalidateStoreQueries } from '../queryClient';
 import { shareOrDownloadFile } from '../storage/phoneSqlite';
@@ -67,6 +68,7 @@ export default function CustomersView({ onGlobalRefresh }: Props) {
   // Invoice modal
   const [showInvoice, setShowInvoice] = useState(false);
   const [sendingInvoice, setSendingInvoice] = useState(false);
+  const invoiceCardRef = useRef<HTMLDivElement | null>(null);
 
   const customersQuery = useQuery({
     queryKey: ['customers'],
@@ -80,8 +82,17 @@ export default function CustomersView({ onGlobalRefresh }: Props) {
     staleTime: 15000,
   });
 
+  const settingsQuery = useQuery({
+    queryKey: ['settings'],
+    queryFn: () => apiFetch<SettingsMap>('/api/settings'),
+    staleTime: 30000,
+  });
+
   const customers = customersQuery.data || [];
   const catalog = catalogQuery.data || [];
+  const storeSettings = settingsQuery.data;
+  const displayCurrency = (storeSettings?.default_display_currency || 'BOTH').toUpperCase();
+  const storeName = storeSettings?.store_name || 'متجري الذكي';
 
   useEffect(() => {
     if (customers.length > 0 && (!selectedId || !customers.some((c) => c.id === selectedId))) {
@@ -399,13 +410,41 @@ export default function CustomersView({ onGlobalRefresh }: Props) {
     }
   }
 
+  function formatInvoiceAmount(sar?: number, yer?: number): string {
+    if (displayCurrency === 'SAR') return fmtSar(sar);
+    if (displayCurrency === 'YER') return fmtYer(yer);
+    return `${fmtSar(sar)} — ${fmtYer(yer)}`;
+  }
+
+  async function renderInvoicePngDataUrl(): Promise<string> {
+    if (!invoiceCardRef.current) return '';
+    try {
+      return await toPng(invoiceCardRef.current, {
+        pixelRatio: 2,
+        backgroundColor: '#ffffff',
+        cacheBust: true,
+      });
+    } catch {
+      return '';
+    }
+  }
+
   async function sendWhatsAppInvoice() {
     if (!active || sendingInvoice) return;
     setSendingInvoice(true);
     try {
-      const res = await apiFetch(`/api/customers/${active.id}/send-invoice`, { method: 'POST' });
+      const imageBase64 = await renderInvoicePngDataUrl();
+      const res = await apiFetch(`/api/customers/${active.id}/send-invoice`, {
+        method: 'POST',
+        body: JSON.stringify(imageBase64 ? { imageBase64, imageMime: 'image/png' } : {}),
+      });
       if (res.delivery?.delivered) {
-        notify('success', 'تم إرسال الفاتورة بنجاح إلى واتساب الزبونة ✓');
+        notify(
+          'success',
+          res.sentAsImage
+            ? 'تم إرسال الفاتورة كصورة حقيقية على واتساب الزبونة ✓'
+            : 'تم إرسال الفاتورة بنجاح إلى واتساب الزبونة ✓'
+        );
       } else {
         openWhatsAppDirect(active.phone, res.invoiceText || '');
         notify('info', 'تم فتح محادثة الزبونة في واتساب مع الفاتورة جاهزة للإرسال');
@@ -415,6 +454,26 @@ export default function CustomersView({ onGlobalRefresh }: Props) {
       notify('error', err?.message || 'تعذر إرسال الفاتورة');
     } finally {
       setSendingInvoice(false);
+    }
+  }
+
+  async function handleSaveInvoiceImage() {
+    if (!active) return;
+    const pngDataUrl = await renderInvoicePngDataUrl();
+    if (!pngDataUrl) {
+      notify('error', 'تعذر تجهيز صورة الفاتورة حالياً');
+      return;
+    }
+    try {
+      const a = document.createElement('a');
+      a.href = pngDataUrl;
+      a.download = `invoice-bag-${active.bag_number || active.id}.png`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      notify('success', 'تم حفظ الفاتورة كصورة PNG ✓');
+    } catch (err: any) {
+      notify('error', err?.message || 'تعذر حفظ صورة الفاتورة');
     }
   }
 
@@ -430,20 +489,20 @@ export default function CustomersView({ onGlobalRefresh }: Props) {
 <html lang="ar" dir="rtl"><head><meta charset="utf-8"><title>فاتورة ${active.name}</title>
 <style>body{font-family:sans-serif;padding:20px;color:#1e293b}h1{color:#be123c;margin:0}table{width:100%;border-collapse:collapse;margin-top:16px}th,td{border:1px solid #e2e8f0;padding:8px;text-align:right;font-size:13px}th{background:#fff1f2}.sum{margin-top:16px;font-weight:bold;line-height:1.8}</style>
 </head><body>
-<h1>فاتورة طلبات — ${active.name} (كيس #${active.bag_number || ''})</h1>
+<h1>${storeName} — فاتورة ${active.name} (كيس #${active.bag_number || ''})</h1>
 <p>التاريخ: ${formatLocalDateOnly(new Date().toISOString())}</p>
-<table><thead><tr><th>#</th><th>القطعة</th><th>الكمية</th><th>سعودي</th><th>يمني</th></tr></thead><tbody>
+<table><thead><tr><th>#</th><th>القطعة</th><th>الكمية</th><th>السعر</th></tr></thead><tbody>
 ${items
   .map(
     (it, idx) =>
-      `<tr><td>${idx + 1}</td><td>${it.title}${it.size ? ` (${it.size})` : ''}</td><td>${it.quantity}</td><td>${fmtSar(it.total_sell_sar)}</td><td>${fmtYer(it.total_sell_yer)}</td></tr>`
+      `<tr><td>${idx + 1}</td><td>${it.title}${it.size ? ` (${it.size})` : ''}</td><td>${it.quantity}</td><td>${formatInvoiceAmount(it.total_sell_sar, it.total_sell_yer)}</td></tr>`
   )
   .join('')}
 </tbody></table>
 <div class="sum">
-<div>الإجمالي الكلي: ${fmtSar(active.totals?.total_sar)} — ${fmtYer(active.totals?.total_yer)}</div>
-<div>المدفوع: ${fmtSar(active.totals?.paid_sar)} — ${fmtYer(active.totals?.paid_yer)}</div>
-<div>المتبقي للدفع: ${fmtSar(active.totals?.remaining_sar)} — ${fmtYer(active.totals?.remaining_yer)}</div>
+<div>الإجمالي الكلي: ${formatInvoiceAmount(active.totals?.total_sar, active.totals?.total_yer)}</div>
+<div>المدفوع: ${formatInvoiceAmount(active.totals?.paid_sar, active.totals?.paid_yer)}</div>
+<div>المتبقي للدفع: ${formatInvoiceAmount(active.totals?.remaining_sar, active.totals?.remaining_yer)}</div>
 </div></body></html>`;
     try {
       await shareOrDownloadFile({
@@ -1067,11 +1126,20 @@ ${items
               <button type="button" onClick={() => setShowInvoice(false)} className="cursor-pointer"><X className="w-5 h-5" /></button>
             </div>
 
-            <div className="border-2 border-rose-100 rounded-2xl p-5 bg-gradient-to-b from-rose-50/40 to-white">
+            <div
+              ref={invoiceCardRef}
+              className="border-2 border-rose-100 rounded-2xl p-5 bg-gradient-to-b from-rose-50/40 to-white"
+            >
               <div className="flex items-center justify-between border-b border-rose-100 pb-3 mb-4">
                 <div>
-                  <div className="text-lg font-extrabold text-rose-700">🌸 متجري الذكي</div>
-                  <div className="text-xs text-slate-500">فاتورة طلبات تفصيلية بالريال السعودي واليمني</div>
+                  <div className="text-lg font-extrabold text-rose-700">🌸 {storeName}</div>
+                  <div className="text-xs text-slate-500">
+                    {displayCurrency === 'SAR'
+                      ? 'فاتورة طلبات تفصيلية بالريال السعودي'
+                      : displayCurrency === 'YER'
+                      ? 'فاتورة طلبات تفصيلية بالريال اليمني'
+                      : 'فاتورة طلبات تفصيلية بالريال السعودي واليمني'}
+                  </div>
                 </div>
                 <div className="text-left">
                   <div className="inline-block px-3 py-1 rounded-xl bg-rose-600 text-white text-sm font-extrabold">
@@ -1088,7 +1156,12 @@ ${items
                     <div key={it.id} className="flex items-center gap-3 p-2.5 bg-white rounded-xl border border-slate-100">
                       <span className="text-xs font-bold text-slate-400 w-5">{idx + 1}.</span>
                       {it.image_url && (
-                        <img src={it.image_url} alt={it.title} className="w-12 h-12 rounded-lg object-cover border" />
+                        <img
+                          src={it.image_url}
+                          alt={it.title}
+                          crossOrigin="anonymous"
+                          className="w-12 h-12 rounded-lg object-cover border"
+                        />
                       )}
                       <div className="flex-1 text-xs">
                         <div className="font-bold text-slate-900">{it.title}</div>
@@ -1097,8 +1170,12 @@ ${items
                         </div>
                       </div>
                       <div className="text-left text-xs shrink-0">
-                        <div className="font-extrabold text-slate-900">{fmtSar(it.total_sell_sar)}</div>
-                        <div className="font-bold text-rose-600">{fmtYer(it.total_sell_yer)}</div>
+                        {displayCurrency !== 'YER' && (
+                          <div className="font-extrabold text-slate-900">{fmtSar(it.total_sell_sar)}</div>
+                        )}
+                        {displayCurrency !== 'SAR' && (
+                          <div className="font-bold text-rose-600">{fmtYer(it.total_sell_yer)}</div>
+                        )}
                       </div>
                     </div>
                   ))}
@@ -1107,15 +1184,15 @@ ${items
               <div className="border-t border-rose-200 pt-3 space-y-1.5 text-sm">
                 <div className="flex justify-between">
                   <span className="text-slate-600">الإجمالي الكلي:</span>
-                  <strong>{fmtSar(active.totals?.total_sar)} — {fmtYer(active.totals?.total_yer)}</strong>
+                  <strong>{formatInvoiceAmount(active.totals?.total_sar, active.totals?.total_yer)}</strong>
                 </div>
                 <div className="flex justify-between text-emerald-700">
                   <span>المدفوع (العربون):</span>
-                  <strong>{fmtSar(active.totals?.paid_sar)} — {fmtYer(active.totals?.paid_yer)}</strong>
+                  <strong>{formatInvoiceAmount(active.totals?.paid_sar, active.totals?.paid_yer)}</strong>
                 </div>
                 <div className="flex justify-between text-base font-extrabold text-rose-700 pt-1 border-t border-dashed border-rose-200">
                   <span>المتبقي للدفع:</span>
-                  <span>{fmtSar(active.totals?.remaining_sar)} — {fmtYer(active.totals?.remaining_yer)}</span>
+                  <span>{formatInvoiceAmount(active.totals?.remaining_sar, active.totals?.remaining_yer)}</span>
                 </div>
               </div>
             </div>
@@ -1128,7 +1205,15 @@ ${items
                 className="flex-1 flex items-center justify-center gap-2 bg-emerald-600 hover:bg-emerald-700 text-white py-2.5 rounded-xl text-sm font-bold cursor-pointer disabled:opacity-50"
               >
                 <Send className="w-4 h-4" />
-                {sendingInvoice ? 'جاري الإرسال...' : 'إرسال الفاتورة على واتساب الزبونة'}
+                {sendingInvoice ? 'جاري تجهيز الصورة والإرسال...' : 'إرسال الفاتورة كصورة على واتساب'}
+              </button>
+              <button
+                type="button"
+                onClick={handleSaveInvoiceImage}
+                className="flex items-center gap-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 px-3.5 py-2.5 rounded-xl text-sm font-bold cursor-pointer"
+              >
+                <ImageIcon className="w-4 h-4" />
+                حفظ كصورة
               </button>
               <button
                 type="button"
@@ -1136,7 +1221,7 @@ ${items
                 className="flex items-center gap-1.5 bg-slate-100 hover:bg-slate-200 text-slate-800 px-4 py-2.5 rounded-xl text-sm font-bold cursor-pointer"
               >
                 {onAndroid ? <Share2 className="w-4 h-4" /> : <Printer className="w-4 h-4" />}
-                {onAndroid ? 'حفظ / مشاركة الفاتورة' : 'طباعة'}
+                {onAndroid ? 'مشاركة' : 'طباعة'}
               </button>
             </div>
           </div>

@@ -1,76 +1,39 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { GoogleGenAI } from '@google/genai';
-import { db, getSettings, getCustomerSummary, getActiveBatch, getKnownSupplierPhones, reclassifyContact, UPLOADS_DIR } from './db.mjs';
-import { calculateSheinPricing, buildQuoteReplyAr, buildInvoiceTextAr, formatDualPrice } from './pricing.mjs';
+import {
+  db,
+  getSettings,
+  getCustomerSummary,
+  getActiveBatch,
+  getKnownSupplierPhones,
+  reclassifyContact,
+  recordAuditLog,
+  UPLOADS_DIR,
+} from './db.mjs';
+import {
+  calculateSheinPricing,
+  buildQuoteReplyAr,
+  buildInvoiceTextAr,
+  buildOrderStatusReplyAr,
+  formatDualPrice,
+  isValidConfirmedPrice,
+} from './pricing.mjs';
 import { extractSheinLinksAndSku, lookupSheinProduct, buildSheinSearchUrl } from './shein.mjs';
 import { classifyContactFromContent } from './classifier.mjs';
-
-const CONFIRM_REGEX = /(اعتمد|أعتمد|اضيف|أضيف|ضيفي|سجلي|احجزي|خذيه|اطلبي|أطلبي|ابغى هذا|أبغى هذا|اريده|أريده|موافقة|تمام ضيفي|تم اعتمد)/i;
-const BALANCE_REGEX = /(كم حساب|كم الاجمال|كم الإجمال|فاتورت|الفاتور|كم علي|كم الباقي|كم المتبقي|حسابي)/i;
-const STATUS_REGEX = /(وين طلب|فين طلب|متى توصل|متى يوصل|وصلت طلب|حالة الطلب|شحنتي)/i;
-const SIZE_ASCII_REGEX = /(?:مقاس|size|سايز)?\s*\b(XXS|XS|S|M|L|XL|XXL|2XL|3XL|4XL|0XL|1XL|3[5-9]|4[0-4])\b/i;
-const SIZE_AR_REGEX = /(سمول|ميديم|لارج|اكس لارج|إكس لارج|فري سايز)/i;
-const COLOR_REGEX = /(أسود|اسود|أبيض|ابيض|بيج|وردي|زهري|أحمر|احمر|كحلي|أزرق|ازرق|أخضر|اخضر|بني|رمادي|ذهبي|فضي|موف|بنفسجي|أصفر|اصفر|عنابي|سماوي)/i;
-const QTY_REGEX = /(?:عدد|حبتين|قطعتين|كمية)\s*(\d+)|(\d+)\s*(?:حبة|حبات|قطع|قطعة)/i;
-
-function extractAttributesLocal(text = '') {
-  const sizeAscii = text.match(SIZE_ASCII_REGEX);
-  const sizeAr = text.match(SIZE_AR_REGEX);
-  const colorMatch = text.match(COLOR_REGEX);
-  let quantity = 1;
-  if (/حبتين|قطعتين|اثنتين|ثنتين/.test(text)) quantity = 2;
-  else if (/ثلاث|3\s*(حبات|قطع)/.test(text)) quantity = 3;
-  else {
-    const qm = text.match(QTY_REGEX);
-    if (qm) quantity = Math.max(1, Number(qm[1] || qm[2] || 1));
-  }
-  return {
-    size: sizeAscii ? sizeAscii[1].toUpperCase() : sizeAr ? sizeAr[1] : '',
-    color: colorMatch ? colorMatch[1] : '',
-    quantity,
-  };
-}
-
-function normalizeArabicText(s = '') {
-  return String(s || '')
-    .toLowerCase()
-    .replace(/[\u064B-\u065F\u0670]/g, '')
-    .replace(/[أإآ]/g, 'ا')
-    .replace(/ة/g, 'ه')
-    .replace(/ى/g, 'ي')
-    .trim();
-}
+import {
+  extractAttributesLocal,
+  matchCatalogSmart,
+  detectCustomerIntent,
+  buildNumberedOptionsReplyAr,
+  buildHumanHandoffReplyAr,
+  buildRejectionReplyAr,
+  buildAmbiguousConfirmReplyAr,
+} from '../shared/botNlu.mjs';
 
 export function matchCatalogWithCandidates(text = '', catalogOverride = null) {
   const items = catalogOverride || db.prepare('SELECT * FROM catalog_items WHERE in_stock = 1').all();
-  const normalized = normalizeArabicText(text);
-  if (!normalized || items.length === 0) return { bestMatch: null, candidates: [] };
-
-  const queryTokens = normalized.split(/[\s,،.\-\/_|()]+/).filter((w) => w.length >= 2);
-  const scored = [];
-
-  for (const item of items) {
-    let score = 0;
-    const normSku = normalizeArabicText(item.sku || '');
-    if (normSku && normalized.includes(normSku)) score += 12;
-
-    const itemText = normalizeArabicText(`${item.title} ${item.keywords} ${item.category} ${item.supplier_name}`);
-    const words = Array.from(new Set(itemText.split(/[\s,،.\-\/_|()]+/).filter((w) => w.length >= 2)));
-    for (const w of words) {
-      if (normalized.includes(w)) score += w.length >= 4 ? 3 : 2;
-    }
-    for (const qt of queryTokens) {
-      if (qt.length >= 3 && itemText.includes(qt) && !words.includes(qt)) score += 1;
-    }
-    if (score > 0) scored.push({ item, score });
-  }
-
-  scored.sort((a, b) => b.score - a.score);
-  return {
-    bestMatch: scored.length > 0 && scored[0].score >= 3 ? scored[0].item : null,
-    candidates: scored.slice(0, 3).map((s) => s.item),
-  };
+  return matchCatalogSmart(text, items);
 }
 
 function matchCatalogLocal(text = '') {
@@ -295,25 +258,89 @@ export async function processCustomerMessage({ customer, body = '', mediaUrl = '
     }
   }
 
-  // 2. Determine intent (Gemini or smart local fallback)
-  let intent = geminiResult?.intent || 'general_chat';
-  if (!usedGemini) {
-    if (BALANCE_REGEX.test(text)) intent = 'check_balance';
-    else if (STATUS_REGEX.test(text)) intent = 'order_status';
-    else if (CONFIRM_REGEX.test(text)) intent = 'confirm_order';
-    else if (sheinExtracted.primaryUrl || sheinExtracted.sku || mediaType === 'image' || matchCatalogLocal(text)) {
-      intent = 'price_inquiry';
+  // 2. Determine intent using unified Arabic dialect NLU (with negation & human-handoff priority!)
+  const lastQuotedAny = db
+    .prepare("SELECT * FROM order_items WHERE customer_id = ? AND status = 'quoted' ORDER BY id DESC LIMIT 1")
+    .get(customer.id);
+
+  // Extract pending numbered catalog options from the latest outbound bot message (if any)
+  let pendingOptions = [];
+  for (let i = recentMessages.length - 1; i >= 0; i--) {
+    const rm = recentMessages[i];
+    if (rm.direction === 'out' && rm.ai_analysis_json) {
+      try {
+        const parsed = JSON.parse(rm.ai_analysis_json);
+        if (Array.isArray(parsed?.pending_options) && parsed.pending_options.length > 0) {
+          pendingOptions = parsed.pending_options;
+        }
+      } catch {
+        // ignore
+      }
+      break;
     }
   }
 
-  const size = geminiResult?.size || localAttrs.size;
-  const color = geminiResult?.color || localAttrs.color;
-  const quantity = Math.max(1, Number(geminiResult?.quantity || localAttrs.quantity || 1));
+  const nlu = detectCustomerIntent(text, {
+    pendingOptions,
+    hasQuotedItem: Boolean(lastQuotedAny),
+  });
+
+  // Safety rule: Human handoff, Negation/Rejection, Numbered selection, and Ambiguous reply ALWAYS override raw LLM guess!
+  let intent = nlu.intent;
+  if (intent === 'general_chat' && usedGemini && geminiResult?.intent) {
+    intent = geminiResult.intent;
+  }
+  if (intent === 'general_chat' && (sheinExtracted.primaryUrl || sheinExtracted.sku || mediaType === 'image')) {
+    intent = 'price_inquiry';
+  }
+
+  const size = geminiResult?.size || nlu.attrs.size;
+  const color = geminiResult?.color || nlu.attrs.color;
+  const quantity = Math.max(1, Number(geminiResult?.quantity || nlu.attrs.quantity || 1));
+
+  // Case 0 (P3-B5): Human Handoff -> pause bot, flag needs_human = 1, notify store owner!
+  if (intent === 'needs_human') {
+    db.prepare('UPDATE customers SET ai_enabled = 0, needs_human = 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(customer.id);
+    recordAuditLog({
+      entityType: 'customer',
+      entityId: customer.id,
+      action: 'human_handoff',
+      fromValue: 'ai_enabled=1',
+      toValue: 'ai_enabled=0,needs_human=1',
+      note: text.slice(0, 140),
+    });
+    return {
+      usedGemini,
+      analysis: { intent: 'needs_human', human_handoff: true, ...geminiResult },
+      replyText: buildHumanHandoffReplyAr(settings),
+      createdItem: null,
+    };
+  }
+
+  // Case 1 (P3-B1): Negation / Refusal -> NEVER add or confirm any item!
+  if (intent === 'reject_order') {
+    return {
+      usedGemini,
+      analysis: { intent: 'reject_order', negated: true, ...geminiResult },
+      replyText: buildRejectionReplyAr(settings),
+      createdItem: null,
+    };
+  }
+
+  // Case 2 (P3-B1): Ambiguous soft reply ("طيب", "تمام", "اوك") -> Ask clarifying question, NEVER add order blindly!
+  if (intent === 'ambiguous_confirm') {
+    return {
+      usedGemini,
+      analysis: { intent: 'ambiguous_confirm', quoted_item_id: lastQuotedAny?.id || null },
+      replyText: buildAmbiguousConfirmReplyAr(lastQuotedAny, settings),
+      createdItem: null,
+    };
+  }
 
   // Case A: Customer asks for balance / invoice
   if (intent === 'check_balance') {
     const summary = getCustomerSummary(customer.id);
-    const replyText = buildInvoiceTextAr(summary, settings.store_name);
+    const replyText = buildInvoiceTextAr(summary, settings);
     return {
       usedGemini,
       analysis: { intent: 'check_balance', ...geminiResult },
@@ -322,69 +349,61 @@ export async function processCustomerMessage({ customer, body = '', mediaUrl = '
     };
   }
 
-  // Case B: Customer asks for order status
+  // Case B (P3-C3): Customer asks for order status -> real stored stages
   if (intent === 'order_status') {
     const summary = getCustomerSummary(customer.id);
-    const active = (summary.items || []).filter((i) => i.status !== 'quoted' && i.status !== 'cancelled');
-    const statusLabels = {
-      confirmed: 'مؤكد (بانتظار رفع الدفعة)',
-      ordered: 'تم طلبه بنجاح',
-      shipping: 'في الطريق (قيد الشحن)',
-      arrived: 'وصلت الشحنة (جاري الفرز)',
-      sorted: 'تم الفرز وجاهز للاستلام ✅',
-      delivered: 'تم التسليم',
-    };
-    let replyText = `أهلاً بكِ يا ${customer.name} 🌸\n`;
-    if (active.length === 0) {
-      replyText += 'لا توجد لديكِ طلبات مؤكدة حالياً. أرسلي صورة أو رابط أي منتج وسنحسبه لكِ فوراً!';
-    } else {
-      replyText += `📦 حالة طلباتك (كيس رقم #${customer.bag_number}):\n`;
-      active.slice(0, 10).forEach((it, idx) => {
-        replyText += `${idx + 1}. ${it.title} — *${statusLabels[it.status] || it.status}*\n`;
-      });
-      replyText += `\n💳 المتبقي: *${formatDualPrice(summary.totals.remaining_sar, summary.totals.remaining_yer, settings)}*`;
-    }
+    const replyText = buildOrderStatusReplyAr(summary, settings);
     return { usedGemini, analysis: { intent: 'order_status', ...geminiResult }, replyText, createdItem: null };
   }
 
   // Case C: Customer confirms adding the last quoted item (only if already priced > 0!)
   if (intent === 'confirm_order') {
     const lastQuoted = db
-      .prepare("SELECT * FROM order_items WHERE customer_id = ? AND status = 'quoted' AND unit_sell_sar > 0 ORDER BY id DESC LIMIT 1")
+      .prepare("SELECT * FROM order_items WHERE customer_id = ? AND status = 'quoted' AND unit_sell_sar > 0 AND unit_sell_yer > 0 ORDER BY id DESC LIMIT 1")
       .get(customer.id);
 
     if (!lastQuoted) {
       const unpriced = db
-        .prepare("SELECT * FROM order_items WHERE customer_id = ? AND status = 'quoted' AND unit_sell_sar <= 0 ORDER BY id DESC LIMIT 1")
+        .prepare("SELECT * FROM order_items WHERE customer_id = ? AND status = 'quoted' AND (unit_sell_sar <= 0 OR unit_sell_yer <= 0) ORDER BY id DESC LIMIT 1")
         .get(customer.id);
       if (unpriced) {
         return {
           usedGemini,
           analysis: { intent: 'confirm_order', needs_red_price: true, quoted_item_id: unpriced.id, ...geminiResult },
-          replyText: `وصلني تأكيدك يا ${customer.name} 🌸 جاري اعتماد السعر الأحمر للقطعة (${unpriced.title}) وسأؤكد إضافتها لسلتك فور تسعيرها ✨`,
+          replyText: `وصلني تأكيدك يا ${customer.name} 🌸 جاري اعتماد السعر النهائي للقطعة (${unpriced.title}) وسأؤكد إضافتها لسلتك فور تسعيرها ✨`,
           createdItem: null,
         };
       }
     }
 
-    if (lastQuoted) {
+    if (lastQuoted && isValidConfirmedPrice(lastQuoted.unit_sell_sar, lastQuoted.unit_sell_yer)) {
       const finalSize = size || lastQuoted.size;
       const finalColor = color || lastQuoted.color;
       const finalQty = quantity > 1 ? quantity : lastQuoted.quantity;
       const batch = getActiveBatch(lastQuoted.source_type, lastQuoted.supplier_name);
+      const rate = Number(settings.sar_to_yer_rate || 530);
       const totalSar = Number((lastQuoted.unit_sell_sar * finalQty).toFixed(2));
       const totalYer = Math.round(lastQuoted.unit_sell_yer * finalQty);
 
       db.prepare(`
         UPDATE order_items
-        SET status = 'confirmed', batch_id = ?, size = ?, color = ?, quantity = ?, total_sell_sar = ?, total_sell_yer = ?
+        SET status = 'confirmed', batch_id = ?, size = ?, color = ?, quantity = ?, total_sell_sar = ?, total_sell_yer = ?, exchange_rate_used = ?
         WHERE id = ?
-      `).run(batch.id, finalSize, finalColor, finalQty, totalSar, totalYer, lastQuoted.id);
+      `).run(batch.id, finalSize, finalColor, finalQty, totalSar, totalYer, lastQuoted.exchange_rate_used || rate, lastQuoted.id);
+
+      recordAuditLog({
+        entityType: 'order_item',
+        entityId: lastQuoted.id,
+        action: 'status_change',
+        fromValue: 'quoted',
+        toValue: 'confirmed',
+        note: `تأكيد عبر واتساب (${finalQty}× ${lastQuoted.title})`,
+      });
 
       const updatedItem = db.prepare('SELECT * FROM order_items WHERE id = ?').get(lastQuoted.id);
       const summary = getCustomerSummary(customer.id);
       const replyText = [
-        `تم اعتماد وإضافة الطلب إلى سلتك بنجاح يا ${customer.name} ✅🌸`,
+        `تم اعتماد وإضافة الطلب إلى سلتك في *${settings.store_name || 'متجري الذكي'}* بنجاح يا ${customer.name} ✅🌸`,
         `🛍️ ${updatedItem.title}${finalSize ? ` | مقاس: ${finalSize}` : ''}${finalColor ? ` | لون: ${finalColor}` : ''}`,
         `💵 سعر القطعة: *${formatDualPrice(updatedItem.total_sell_sar, updatedItem.total_sell_yer, settings)}*`,
         `🧾 إجمالي سلتك الآن (${summary.totals.confirmed_count} قطع): *${formatDualPrice(summary.totals.total_sar, summary.totals.total_yer, settings)}*`,
@@ -399,13 +418,13 @@ export async function processCustomerMessage({ customer, body = '', mediaUrl = '
       };
     }
 
-    // Check if they mentioned a catalog item while confirming
+    // Check if they mentioned a confident catalog item while confirming
     const cat =
       (geminiResult?.matched_catalog_id
         ? db.prepare('SELECT * FROM catalog_items WHERE id = ?').get(geminiResult.matched_catalog_id)
         : null) || matchCatalogLocal(text);
 
-    if (cat) {
+    if (cat && isValidConfirmedPrice(cat.sell_sar, cat.sell_yer || Math.round(Number(cat.sell_sar || 0) * Number(settings.sar_to_yer_rate || 530)))) {
       const batch = getActiveBatch('supplier', cat.supplier_name);
       const rate = Number(settings.sar_to_yer_rate || 530);
       const sellSar = Number(cat.sell_sar || 0);
@@ -415,26 +434,48 @@ export async function processCustomerMessage({ customer, body = '', mediaUrl = '
           INSERT INTO order_items (
             customer_id, batch_id, source_type, supplier_name, title, sku, image_url,
             size, color, quantity, original_price_sar, red_price_sar, commission_sar, shipping_sar,
-            unit_cost_sar, unit_sell_sar, unit_sell_yer, total_sell_sar, total_sell_yer, status
-          ) VALUES (?, ?, 'supplier', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, 'confirmed')
+            unit_cost_sar, unit_sell_sar, unit_sell_yer, total_sell_sar, total_sell_yer, exchange_rate_used, status
+          ) VALUES (?, ?, 'supplier', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, 'confirmed')
         `)
         .run(
           customer.id, batch.id, cat.supplier_name, cat.title, cat.sku, cat.image_url || mediaUrl,
           size, color, quantity, sellSar, cat.cost_sar, Number((sellSar - cat.cost_sar).toFixed(2)),
-          cat.cost_sar, sellSar, sellYer, Number((sellSar * quantity).toFixed(2)), Math.round(sellYer * quantity)
+          cat.cost_sar, sellSar, sellYer, Number((sellSar * quantity).toFixed(2)), Math.round(sellYer * quantity), rate
         );
       const created = db.prepare('SELECT * FROM order_items WHERE id = ?').get(res.lastInsertRowid);
+      recordAuditLog({
+        entityType: 'order_item',
+        entityId: created.id,
+        action: 'created',
+        fromValue: '',
+        toValue: 'confirmed',
+        note: `تأكيد مباشر من الكتالوج: ${cat.title}`,
+      });
       const summary = getCustomerSummary(customer.id);
       const replyText = [
-        `تم اعتماد وإضافة *${cat.title}* إلى سلتك بنجاح ✅🌸`,
+        `تم اعتماد وإضافة *${cat.title}* إلى سلتك في *${settings.store_name || 'متجري الذكي'}* بنجاح ✅🌸`,
         `💵 السعر: *${formatDualPrice(created.total_sell_sar, created.total_sell_yer, settings)}*`,
         `🧾 إجمالي سلتك الآن: *${formatDualPrice(summary.totals.total_sar, summary.totals.total_yer, settings)}*`,
       ].join('\n');
       return { usedGemini, analysis: { intent: 'confirm_order', matched_catalog_id: cat.id }, replyText, createdItem: created };
     }
+
+    // Confirmed without any priced item -> ask which item they want!
+    return {
+      usedGemini,
+      analysis: { intent: 'ambiguous_confirm' },
+      replyText: `أبشري يا ${customer.name} 🌸 أرسلي لي اسم المنتج أو صورته أو رابطه لأضيفه لسلتك فوراً ✨`,
+      createdItem: null,
+    };
   }
 
-  // Case D: Price Inquiry (SHEIN link/SKU, Catalog match, or Product photo)
+  // Case D: Numbered option selection OR Price Inquiry (SHEIN link/SKU, Catalog match, or Product photo)
+  let selectedFromOptions = null;
+  if (intent === 'select_option' && nlu.optionIndex !== null && pendingOptions[nlu.optionIndex]) {
+    const opt = pendingOptions[nlu.optionIndex];
+    selectedFromOptions = db.prepare('SELECT * FROM catalog_items WHERE id = ?').get(Number(opt.id));
+  }
+
   const combinedMatchQuery = [
     text,
     geminiResult?.product_title,
@@ -444,19 +485,55 @@ export async function processCustomerMessage({ customer, body = '', mediaUrl = '
   ]
     .filter(Boolean)
     .join(' ');
-  const { bestMatch: localCatMatch, candidates: catalogCandidates } = matchCatalogWithCandidates(
-    combinedMatchQuery,
-    catalogItems
-  );
+  const {
+    bestMatch: localCatMatch,
+    candidates: catalogCandidates,
+    ambiguous: catalogAmbiguous,
+  } = matchCatalogWithCandidates(combinedMatchQuery, catalogItems);
+
+  // P3-B2: Multiple close catalog matches -> present numbered choices instead of guessing!
+  if (!selectedFromOptions && catalogAmbiguous && catalogCandidates.length >= 2 && !sheinExtracted.primaryUrl && !sheinExtracted.sku) {
+    const optionsPayload = catalogCandidates.map((c) => ({
+      id: c.id,
+      title: c.title,
+      sell_sar: c.sell_sar,
+      sell_yer: c.sell_yer,
+      supplier_name: c.supplier_name,
+    }));
+    const replyText = buildNumberedOptionsReplyAr(catalogCandidates, settings, formatDualPrice);
+    return {
+      usedGemini,
+      analysis: {
+        intent: 'price_inquiry',
+        ambiguous_catalog: true,
+        pending_options: optionsPayload,
+      },
+      replyText,
+      createdItem: null,
+    };
+  }
+
   const matchedCatalog =
+    selectedFromOptions ||
     (geminiResult?.matched_catalog_id
       ? db.prepare('SELECT * FROM catalog_items WHERE id = ?').get(geminiResult.matched_catalog_id)
-      : null) || localCatMatch;
+      : null) ||
+    localCatMatch;
 
   if (matchedCatalog) {
     const rate = Number(settings.sar_to_yer_rate || 530);
     const sellSar = Number(matchedCatalog.sell_sar || 0);
     const sellYer = Number(matchedCatalog.sell_yer || Math.round(sellSar * rate));
+    // P3-B3: Zero/unconfirmed price guard
+    if (!isValidConfirmedPrice(sellSar, sellYer)) {
+      return {
+        usedGemini,
+        analysis: { intent: 'price_inquiry', needs_red_price: true, matched_catalog_id: matchedCatalog.id },
+        replyText: `أهلاً بكِ يا غالية في *${settings.store_name || 'متجري الذكي'}* 🌸\nالمنتج *${matchedCatalog.title}* متوفر، وسنتأكد من سعره المحدّث اليوم ونرد عليكِ فوراً ✨`,
+        createdItem: null,
+      };
+    }
+
     const pricing = {
       red_price_sar: Number(matchedCatalog.cost_sar || 0),
       unit_sell_sar: sellSar,
@@ -466,20 +543,20 @@ export async function processCustomerMessage({ customer, body = '', mediaUrl = '
       quantity,
     };
 
-    // Save as 'quoted' item so if customer replies "اعتمدي", it confirms immediately!
+    // Save as 'quoted' item (batch_id = NULL ALWAYS per P3-A1!)
     const qRes = db
       .prepare(`
         INSERT INTO order_items (
-          customer_id, source_type, supplier_name, title, sku, image_url,
+          customer_id, batch_id, source_type, supplier_name, title, sku, image_url,
           size, color, quantity, original_price_sar, red_price_sar, commission_sar, shipping_sar,
-          unit_cost_sar, unit_sell_sar, unit_sell_yer, total_sell_sar, total_sell_yer, status
-        ) VALUES (?, 'supplier', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, 'quoted')
+          unit_cost_sar, unit_sell_sar, unit_sell_yer, total_sell_sar, total_sell_yer, exchange_rate_used, status
+        ) VALUES (?, NULL, 'supplier', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, 'quoted')
       `)
       .run(
         customer.id, matchedCatalog.supplier_name, matchedCatalog.title, matchedCatalog.sku,
         matchedCatalog.image_url || mediaUrl, size, color, quantity, sellSar, matchedCatalog.cost_sar,
         Number((sellSar - matchedCatalog.cost_sar).toFixed(2)), matchedCatalog.cost_sar, sellSar, sellYer,
-        pricing.total_sell_sar, pricing.total_sell_yer
+        pricing.total_sell_sar, pricing.total_sell_yer, rate
       );
 
     const replyText = buildQuoteReplyAr({
@@ -490,6 +567,7 @@ export async function processCustomerMessage({ customer, body = '', mediaUrl = '
       pricing,
       sourceType: 'supplier',
       supplierName: matchedCatalog.supplier_name,
+      settingsOverride: settings,
     });
     return {
       usedGemini,

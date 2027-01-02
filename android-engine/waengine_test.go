@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -434,3 +435,57 @@ func TestPhase1StateTransitionsLIDDedupReceiptsAndSessionSafety(t *testing.T) {
 		t.Fatalf("temporary disconnect wiped saved session!")
 	}
 }
+
+func TestPhase3BackgroundAutoReplyConfigAndRules(t *testing.T) {
+	dir := t.TempDir()
+	token := "phase3_bg_token_xyz"
+	if errStr := StartServer(dir, 18463, token); errStr != "" {
+		t.Fatalf("StartServer failed: %s", errStr)
+	}
+	defer StopServer()
+
+	// Configure background auto-reply via /wa/auto-reply-config
+	cfgBody := `{"botMode":"auto","storeName":"متجر الأناقة","greeting":"أهلاً بكِ في متجر الأناقة","mutedJids":["967700000001@s.whatsapp.net"],"supplierPhones":["967700000002"]}`
+	resp := authedReq(t, http.MethodPost, "http://127.0.0.1:18463/wa/auto-reply-config", token, "", cfgBody)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on POST /wa/auto-reply-config, got %d", resp.StatusCode)
+	}
+
+	getResp := authedReq(t, http.MethodGet, "http://127.0.0.1:18463/wa/auto-reply-config", token, "", "")
+	var out struct {
+		OK              bool              `json:"ok"`
+		BackgroundReady bool              `json:"backgroundReady"`
+		Config          bgAutoReplyConfig `json:"config"`
+	}
+	_ = json.NewDecoder(getResp.Body).Decode(&out)
+	getResp.Body.Close()
+	if !out.OK || !out.BackgroundReady || out.Config.StoreName != "متجر الأناقة" {
+		t.Fatalf("unexpected auto-reply config response: %+v", out)
+	}
+
+	// Verify human handoff rule
+	handoffReply, needsHuman := evaluateBackgroundAutoReplyText(out.Config, "ابغى اكلم الموظفة عندي مشكلة في الطلب")
+	if !needsHuman || !strings.Contains(handoffReply, "متجر الأناقة") {
+		t.Fatalf("expected needsHuman=true with store name, got needsHuman=%v reply=%q", needsHuman, handoffReply)
+	}
+
+	// Verify negation rule does NOT confirm
+	negReply, negHuman := evaluateBackgroundAutoReplyText(out.Config, "ما اريده غالي")
+	if negHuman || !strings.Contains(negReply, "ما أضفنا") {
+		t.Fatalf("expected polite refusal acknowledgement, got reply=%q", negReply)
+	}
+
+	// Verify confirmation/balance queries are safely queued for WebView DB instead of mutated in Go
+	skipReply, _ := evaluateBackgroundAutoReplyText(out.Config, "اعتمدي الطلب مقاس M")
+	if skipReply != "" {
+		t.Fatalf("expected empty bg reply for order confirmation so WebView handles DB atomically, got %q", skipReply)
+	}
+
+	// Verify safe greeting works when screen is off
+	greetReply, _ := evaluateBackgroundAutoReplyText(out.Config, "السلام عليكم")
+	if greetReply != "أهلاً بكِ في متجر الأناقة" {
+		t.Fatalf("expected configured greeting, got %q", greetReply)
+	}
+}
+

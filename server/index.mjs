@@ -17,6 +17,8 @@ import {
   reclassifyContact,
   getActiveBatch,
   getCustomerSummary,
+  recordAuditLog,
+  listAuditLogs,
   clearDemoData,
   resetAllStoreData,
   summarizeBackupPayload,
@@ -26,6 +28,12 @@ import {
   listServerAutoBackups,
 } from './db.mjs';
 import { calculateSheinPricing, buildQuoteReplyAr, buildInvoiceTextAr, formatDualPrice } from './pricing.mjs';
+import {
+  computeBatchMetrics,
+  computeDashboardFinancials,
+  normalizePaymentAmounts,
+  buildFinancialReports,
+} from '../shared/accounting.mjs';
 import { lookupSheinProduct, buildSheinSearchUrl } from './shein.mjs';
 import { analyzeAndMatchProductImage } from './ai.mjs';
 import { whatsappManager } from './whatsapp.mjs';
@@ -55,36 +63,22 @@ app.get('/api/dashboard', (req, res) => {
   const suppliersCount = Number(
     db.prepare("SELECT COUNT(*) AS c FROM customers WHERE contact_type = 'supplier'").get().c || 0
   );
+  const needsHumanCount = Number(
+    db.prepare("SELECT COUNT(*) AS c FROM customers WHERE COALESCE(needs_human, 0) = 1").get().c || 0
+  );
   const pendingDrafts = Number(db.prepare("SELECT COUNT(*) AS c FROM messages WHERE status = 'draft'").get().c || 0);
-  const activeOrders = db
-    .prepare("SELECT * FROM order_items WHERE status NOT IN ('quoted','cancelled')")
-    .all();
-  const quotedItems = db.prepare("SELECT COUNT(*) AS c FROM order_items WHERE status = 'quoted'").get().c || 0;
+  const allItems = db.prepare('SELECT * FROM order_items').all();
+  const allPayments = db.prepare('SELECT * FROM payments').all();
+  const allBatches = db.prepare('SELECT * FROM batches').all();
+  const quotedItems = allItems.filter((i) => i.status === 'quoted').length;
   const catalogCount = Number(db.prepare('SELECT COUNT(*) AS c FROM catalog_items').get().c || 0);
-  const batchesCount = Number(db.prepare('SELECT COUNT(*) AS c FROM batches').get().c || 0);
+  const batchesCount = allBatches.length;
 
-  let totalRevenueSar = 0;
-  let totalRevenueYer = 0;
-  let totalCostSar = 0;
-  let totalProfitSar = 0;
-  let awaitingSort = 0;
-  let sortedItems = 0;
-  let totalPieces = 0;
-
-  for (const it of activeOrders) {
-    const qty = Number(it.quantity || 1);
-    totalPieces += qty;
-    totalRevenueSar += Number(it.total_sell_sar || 0);
-    totalRevenueYer += Number(it.total_sell_yer || 0);
-    totalCostSar += Number(it.unit_cost_sar || 0) * qty;
-    totalProfitSar += Number(it.commission_sar || 0) * qty;
-    if (it.status === 'arrived') awaitingSort += qty;
-    if (it.status === 'sorted' || it.status === 'delivered') sortedItems += qty;
-  }
-
-  const paidRows = db.prepare('SELECT COALESCE(SUM(amount_sar),0) AS ps, COALESCE(SUM(amount_yer),0) AS py FROM payments').get();
-  const totalPaidSar = Number(paidRows.ps || 0);
-  const totalPaidYer = Number(paidRows.py || 0);
+  const financials = computeDashboardFinancials(allItems, allPayments, allBatches, settings);
+  const activeOrders = allItems.filter((i) => i.status !== 'quoted' && i.status !== 'cancelled');
+  const sortedItems = activeOrders
+    .filter((i) => i.status === 'sorted' || i.status === 'delivered')
+    .reduce((s, i) => s + Number(i.quantity || 1), 0);
 
   const recentDrafts = db
     .prepare(`
@@ -102,27 +96,33 @@ app.get('/api/dashboard', (req, res) => {
       store_name: settings.store_name,
       sar_to_yer_rate: Number(settings.sar_to_yer_rate || 530),
       bot_mode: settings.bot_mode,
+      default_display_currency: settings.default_display_currency || 'BOTH',
+      include_shipping_in_profit: settings.include_shipping_in_profit || '0',
       has_gemini_key: Boolean(settings.gemini_api_key && settings.gemini_api_key.trim().length > 10),
     },
     stats: {
       customersCount,
       suppliersCount,
-      totalPieces,
+      needsHumanCount,
+      totalPieces: financials.totalPieces,
       pendingDrafts,
-      quotedItems: Number(quotedItems),
-      awaitingSort,
+      quotedItems,
+      awaitingSort: financials.pendingSortCount,
       sortedItems,
       catalogCount,
       batchesCount,
-      totalRevenueSar: Number(totalRevenueSar.toFixed(2)),
-      totalRevenueYer: Math.round(totalRevenueYer),
-      totalCostSar: Number(totalCostSar.toFixed(2)),
-      totalProfitSar: Number(totalProfitSar.toFixed(2)),
-      totalProfitYer: Math.round(totalProfitSar * Number(settings.sar_to_yer_rate || 530)),
-      totalPaidSar: Number(totalPaidSar.toFixed(2)),
-      totalPaidYer: Math.round(totalPaidYer),
-      totalRemainingSar: Math.max(0, Number((totalRevenueSar - totalPaidSar).toFixed(2))),
-      totalRemainingYer: Math.max(0, Math.round(totalRevenueYer - totalPaidYer)),
+      totalRevenueSar: financials.totalRevenueSar,
+      totalRevenueYer: financials.totalRevenueYer,
+      totalCostSar: financials.totalCostSar,
+      totalShippingCollectedSar: financials.totalShippingCollectedSar,
+      totalShippingCollectedYer: financials.totalShippingCollectedYer,
+      totalProfitSar: financials.totalProfitSar,
+      totalProfitYer: financials.totalProfitYer,
+      totalPaidSar: financials.totalPaidSar,
+      totalPaidYer: financials.totalPaidYer,
+      totalRemainingSar: financials.totalRemainingSar,
+      totalRemainingYer: financials.totalRemainingYer,
+      includeShippingInProfit: financials.includeShippingInProfit,
     },
     recentDrafts,
   });
@@ -539,6 +539,7 @@ app.patch('/api/customers/:id', (req, res) => {
   const city = req.body.city ?? existing.city;
   const notes = req.body.notes ?? existing.notes;
   const ai_enabled = req.body.ai_enabled !== undefined ? (req.body.ai_enabled ? 1 : 0) : existing.ai_enabled;
+  const needs_human = req.body.needs_human !== undefined ? (req.body.needs_human ? 1 : 0) : existing.needs_human || 0;
   let phone = existing.phone;
   let jid = existing.jid;
   if (req.body.phone !== undefined) {
@@ -553,8 +554,8 @@ app.patch('/api/customers/:id', (req, res) => {
     }
   }
   db.prepare(
-    "UPDATE customers SET name = ?, phone = ?, jid = ?, city = ?, notes = ?, ai_enabled = ?, updated_at = datetime('now','localtime') WHERE id = ?"
-  ).run(name, phone, jid, city, notes, ai_enabled, id);
+    "UPDATE customers SET name = ?, phone = ?, jid = ?, city = ?, notes = ?, ai_enabled = ?, needs_human = ?, updated_at = datetime('now','localtime') WHERE id = ?"
+  ).run(name, phone, jid, city, notes, ai_enabled, needs_human, id);
   if (req.body.contact_type && ['customer', 'supplier', 'other'].includes(req.body.contact_type)) {
     reclassifyContact(id, req.body.contact_type, 'manual');
   }
@@ -572,16 +573,35 @@ app.post('/api/customers/:id/payments', (req, res) => {
   if (!customer) return res.status(404).json({ error: 'الزبونة غير موجودة' });
 
   const settings = getSettings();
-  const rate = Number(settings.sar_to_yer_rate || 530);
+  const rate = Number(req.body.exchange_rate_used || settings.sar_to_yer_rate || 530);
   const currency = req.body.currency === 'YER' ? 'YER' : 'SAR';
   const amount = Number(req.body.amount || 0);
   if (amount <= 0) return res.status(400).json({ error: 'يرجى إدخال مبلغ صحيح' });
 
-  const amountSar = currency === 'SAR' ? Number(amount.toFixed(2)) : Number((amount / rate).toFixed(2));
-  const amountYer = currency === 'YER' ? Math.round(amount) : Math.round(amount * rate);
+  const norm = normalizePaymentAmounts({ amount, currency, rate });
+  const ins = db
+    .prepare(
+      'INSERT INTO payments (customer_id, amount_sar, amount_yer, currency, original_amount, exchange_rate_used, method, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+    )
+    .run(
+      customerId,
+      norm.amount_sar,
+      norm.amount_yer,
+      norm.currency,
+      norm.original_amount,
+      norm.exchange_rate_used,
+      req.body.method || 'كريمي',
+      req.body.note || ''
+    );
 
-  db.prepare('INSERT INTO payments (customer_id, amount_sar, amount_yer, currency, method, note) VALUES (?, ?, ?, ?, ?, ?)')
-    .run(customerId, amountSar, amountYer, currency, req.body.method || 'كريمي', req.body.note || '');
+  recordAuditLog({
+    entityType: 'payment',
+    entityId: Number(ins.lastInsertRowid),
+    action: 'created',
+    fromValue: '',
+    toValue: `${norm.original_amount} ${norm.currency} @ ${norm.exchange_rate_used}`,
+    note: `دفعة للزبونة ${customer.name} (${req.body.method || 'كريمي'})`,
+  });
 
   res.json(getCustomerSummary(customerId));
 });
@@ -591,28 +611,50 @@ app.patch('/api/payments/:id', (req, res) => {
   const existing = db.prepare('SELECT * FROM payments WHERE id = ?').get(id);
   if (!existing) return res.status(404).json({ error: 'الدفعة المالية غير موجودة' });
   const settings = getSettings();
-  const rate = Number(settings.sar_to_yer_rate || 530);
+  const rate = Number(req.body.exchange_rate_used || existing.exchange_rate_used || settings.sar_to_yer_rate || 530);
   const currency = req.body.currency ? (req.body.currency === 'YER' ? 'YER' : 'SAR') : existing.currency;
   const rawAmount =
     req.body.amount !== undefined
       ? Number(req.body.amount)
       : currency === 'YER'
-      ? Number(existing.amount_yer)
-      : Number(existing.amount_sar);
+      ? Number(existing.original_amount || existing.amount_yer)
+      : Number(existing.original_amount || existing.amount_sar);
   if (!Number.isFinite(rawAmount) || rawAmount <= 0) {
     return res.status(400).json({ error: 'يرجى إدخال مبلغ صحيح أكبر من صفر' });
   }
-  const amountSar = currency === 'SAR' ? Number(rawAmount.toFixed(2)) : Number((rawAmount / rate).toFixed(2));
-  const amountYer = currency === 'YER' ? Math.round(rawAmount) : Math.round(rawAmount * rate);
+  const norm = normalizePaymentAmounts({ amount: rawAmount, currency, rate });
   const method = req.body.method !== undefined ? String(req.body.method) : existing.method;
   const note = req.body.note !== undefined ? String(req.body.note) : existing.note;
-  db.prepare('UPDATE payments SET amount_sar = ?, amount_yer = ?, currency = ?, method = ?, note = ? WHERE id = ?')
-    .run(amountSar, amountYer, currency, method, note, id);
+  db.prepare(
+    'UPDATE payments SET amount_sar = ?, amount_yer = ?, currency = ?, original_amount = ?, exchange_rate_used = ?, method = ?, note = ? WHERE id = ?'
+  ).run(norm.amount_sar, norm.amount_yer, norm.currency, norm.original_amount, norm.exchange_rate_used, method, note, id);
+
+  recordAuditLog({
+    entityType: 'payment',
+    entityId: id,
+    action: 'updated',
+    fromValue: `${existing.original_amount || existing.amount_sar} ${existing.currency}`,
+    toValue: `${norm.original_amount} ${norm.currency} @ ${norm.exchange_rate_used}`,
+    note: method,
+  });
+
   res.json(getCustomerSummary(existing.customer_id));
 });
 
 app.delete('/api/payments/:id', (req, res) => {
-  db.prepare('DELETE FROM payments WHERE id = ?').run(Number(req.params.id));
+  const id = Number(req.params.id);
+  const existing = db.prepare('SELECT * FROM payments WHERE id = ?').get(id);
+  db.prepare('DELETE FROM payments WHERE id = ?').run(id);
+  if (existing) {
+    recordAuditLog({
+      entityType: 'payment',
+      entityId: id,
+      action: 'deleted',
+      fromValue: `${existing.original_amount || existing.amount_sar} ${existing.currency}`,
+      toValue: '',
+      note: 'حذف دفعة مالية',
+    });
+  }
   res.json({ ok: true });
 });
 
@@ -622,9 +664,31 @@ app.post('/api/customers/:id/send-invoice', async (req, res) => {
     const summary = getCustomerSummary(customerId);
     if (!summary) return res.status(404).json({ error: 'الزبونة غير موجودة' });
     const settings = getSettings();
-    const invoiceText = buildInvoiceTextAr(summary, settings.store_name);
-    const sendRes = await whatsappManager.sendMessage(summary, invoiceText, { isAi: false });
-    res.json({ ok: true, invoiceText, ...sendRes });
+    const invoiceText = buildInvoiceTextAr(summary, settings);
+
+    // P3-C4: Support sending a real rendered PNG invoice image via Baileys!
+    let imageBuffer = null;
+    let mediaUrl = '';
+    const rawImg = String(req.body?.imageBase64 || '').trim();
+    if (rawImg) {
+      const b64 = rawImg.includes(';base64,') ? rawImg.split(';base64,')[1] : rawImg;
+      imageBuffer = Buffer.from(b64, 'base64');
+      if (imageBuffer.length > 0) {
+        const fname = `invoice_${customerId}_${Date.now()}.png`;
+        fs.writeFileSync(path.join(UPLOADS_DIR, fname), imageBuffer);
+        mediaUrl = `/uploads/${fname}`;
+      } else {
+        imageBuffer = null;
+      }
+    }
+
+    const sendRes = await whatsappManager.sendMessage(summary, invoiceText, {
+      isAi: false,
+      imageBuffer,
+      imageMime: 'image/png',
+      mediaUrl,
+    });
+    res.json({ ok: true, invoiceText, mediaUrl, sentAsImage: Boolean(imageBuffer), ...sendRes });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -790,7 +854,13 @@ app.post('/api/order-items', upload.single('image'), (req, res) => {
       };
     }
 
-    const batchId = b.batch_id ? Number(b.batch_id) : status !== 'quoted' ? getActiveBatch(sourceType, supplierName).id : null;
+    // P3-A1: Quoted items NEVER belong to a batch!
+    const batchId =
+      status === 'quoted'
+        ? null
+        : b.batch_id
+        ? Number(b.batch_id)
+        : getActiveBatch(sourceType, supplierName).id;
     const imageUrl = req.file ? `/uploads/${req.file.filename}` : b.image_url || '';
 
     const ins = db
@@ -798,21 +868,44 @@ app.post('/api/order-items', upload.single('image'), (req, res) => {
         INSERT INTO order_items (
           customer_id, batch_id, source_type, supplier_name, title, sku, product_url, image_url,
           size, color, quantity, original_price_sar, red_price_sar, commission_sar, shipping_sar,
-          unit_cost_sar, unit_sell_sar, unit_sell_yer, total_sell_sar, total_sell_yer, status, notes
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          unit_cost_sar, unit_sell_sar, unit_sell_yer, total_sell_sar, total_sell_yer, exchange_rate_used, status, notes
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         customerId, batchId, sourceType, supplierName, b.title || 'منتج جديد', b.sku || '', b.product_url || '', imageUrl,
         b.size || '', b.color || '', quantity, pricing.original_price_sar, pricing.red_price_sar,
         pricing.commission_sar, pricing.shipping_sar, pricing.unit_cost_sar,
-        pricing.unit_sell_sar, pricing.unit_sell_yer, pricing.total_sell_sar, pricing.total_sell_yer, status, b.notes || ''
+        pricing.unit_sell_sar, pricing.unit_sell_yer, pricing.total_sell_sar, pricing.total_sell_yer, rate, status, b.notes || ''
       );
 
     const created = db.prepare('SELECT * FROM order_items WHERE id = ?').get(ins.lastInsertRowid);
+    recordAuditLog({
+      entityType: 'order_item',
+      entityId: created.id,
+      action: 'created',
+      fromValue: '',
+      toValue: status,
+      note: `${created.title} ×${quantity} (${pricing.total_sell_sar} ر.س / ${pricing.total_sell_yer} ر.ي @ ${rate})`,
+    });
     res.json({ ok: true, item: created });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
+});
+
+// P3-C1: List all order items enriched with customer info for the Orders Pipeline board
+app.get('/api/order-items', (req, res) => {
+  const statusFilter = String(req.query.status || '').trim();
+  const sql = `
+    SELECT oi.*, c.name AS customer_name, c.phone AS customer_phone, c.bag_number, c.city AS customer_city
+    FROM order_items oi
+    JOIN customers c ON c.id = oi.customer_id
+    ${statusFilter ? 'WHERE oi.status = ?' : ''}
+    ORDER BY oi.id DESC
+    LIMIT 400
+  `;
+  const rows = statusFilter ? db.prepare(sql).all(statusFilter) : db.prepare(sql).all();
+  res.json(rows);
 });
 
 app.patch('/api/order-items/:id', (req, res) => {
@@ -837,7 +930,10 @@ app.patch('/api/order-items/:id', (req, res) => {
   const notes = req.body.notes ?? existing.notes;
   let batchId = req.body.batch_id !== undefined ? req.body.batch_id : existing.batch_id;
 
-  if (existing.status === 'quoted' && status === 'confirmed' && !batchId) {
+  // P3-A1: Never attach quoted items to any batch; assign active batch ONLY when confirmed!
+  if (status === 'quoted') {
+    batchId = null;
+  } else if (existing.status === 'quoted' && status !== 'cancelled' && !batchId) {
     batchId = getActiveBatch(sourceType, supplierName).id;
   }
 
@@ -847,6 +943,7 @@ app.patch('/api/order-items/:id', (req, res) => {
   let unitCostSar = existing.unit_cost_sar;
   let unitSellSar = existing.unit_sell_sar;
   let unitSellYer = existing.unit_sell_yer;
+  let exchangeRateUsed = existing.exchange_rate_used || rate;
 
   if (catalogMatch) {
     const cSellSar = Number(catalogMatch.sell_sar || 0);
@@ -857,6 +954,7 @@ app.patch('/api/order-items/:id', (req, res) => {
     unitSellSar = cSellSar;
     unitSellYer = Number(catalogMatch.sell_yer || Math.round(cSellSar * rate));
     commissionSar = Number((cSellSar - cCostSar).toFixed(2));
+    exchangeRateUsed = rate;
   } else if (req.body.red_price_sar !== undefined && sourceType === 'shein') {
     const p = calculateSheinPricing({
       redPrice: Number(req.body.red_price_sar),
@@ -870,12 +968,20 @@ app.patch('/api/order-items/:id', (req, res) => {
     unitCostSar = p.unit_cost_sar;
     unitSellSar = p.unit_sell_sar;
     unitSellYer = p.unit_sell_yer;
+    exchangeRateUsed = rate;
   } else if (req.body.unit_sell_sar !== undefined) {
     unitSellSar = Number(req.body.unit_sell_sar);
-    unitSellYer = Math.round(unitSellSar * rate);
+    if (req.body.unit_cost_sar !== undefined) {
+      unitCostSar = Number(req.body.unit_cost_sar);
+      redPriceSar = unitCostSar;
+    }
+    const lockedRate = existing.status !== 'quoted' && existing.exchange_rate_used ? Number(existing.exchange_rate_used) : rate;
+    unitSellYer = Math.round(unitSellSar * lockedRate);
     commissionSar = Number((unitSellSar - unitCostSar - shippingSar).toFixed(2));
+    exchangeRateUsed = lockedRate;
   }
 
+  // P3-A4: Preserve locked unit_sell_yer & total_sell_yer on confirmed items when rate later changes!
   const totalSellSar = Number((unitSellSar * quantity).toFixed(2));
   const totalSellYer = Math.round(unitSellYer * quantity);
   const sortedAt = status === 'sorted' && !existing.sorted_at ? new Date().toISOString() : existing.sorted_at;
@@ -884,21 +990,53 @@ app.patch('/api/order-items/:id', (req, res) => {
     UPDATE order_items
     SET source_type=?, supplier_name=?, title=?, sku=?, size=?, color=?, quantity=?, batch_id=?, status=?,
         red_price_sar=?, commission_sar=?, shipping_sar=?, unit_cost_sar=?,
-        unit_sell_sar=?, unit_sell_yer=?, total_sell_sar=?, total_sell_yer=?,
+        unit_sell_sar=?, unit_sell_yer=?, total_sell_sar=?, total_sell_yer=?, exchange_rate_used=?,
         sorted_at=?, notes=?
     WHERE id=?
   `).run(
     sourceType, supplierName, title, sku, size, color, quantity, batchId, status,
     redPriceSar, commissionSar, shippingSar, unitCostSar,
-    unitSellSar, unitSellYer, totalSellSar, totalSellYer,
+    unitSellSar, unitSellYer, totalSellSar, totalSellYer, exchangeRateUsed,
     sortedAt, notes, id
   );
+
+  if (status !== existing.status) {
+    recordAuditLog({
+      entityType: 'order_item',
+      entityId: id,
+      action: 'status_change',
+      fromValue: existing.status,
+      toValue: status,
+      note: title,
+    });
+  } else if (unitSellSar !== existing.unit_sell_sar || quantity !== existing.quantity) {
+    recordAuditLog({
+      entityType: 'order_item',
+      entityId: id,
+      action: 'price_or_qty_change',
+      fromValue: `${existing.unit_sell_sar}×${existing.quantity}`,
+      toValue: `${unitSellSar}×${quantity}`,
+      note: title,
+    });
+  }
 
   res.json(db.prepare('SELECT * FROM order_items WHERE id = ?').get(id));
 });
 
 app.delete('/api/order-items/:id', (req, res) => {
-  db.prepare('DELETE FROM order_items WHERE id = ?').run(Number(req.params.id));
+  const id = Number(req.params.id);
+  const existing = db.prepare('SELECT * FROM order_items WHERE id = ?').get(id);
+  db.prepare('DELETE FROM order_items WHERE id = ?').run(id);
+  if (existing) {
+    recordAuditLog({
+      entityType: 'order_item',
+      entityId: id,
+      action: 'deleted',
+      fromValue: existing.status,
+      toValue: '',
+      note: existing.title,
+    });
+  }
   res.json({ ok: true });
 });
 
@@ -973,7 +1111,6 @@ app.delete('/api/catalog/:id', (req, res) => {
 // ===================== BATCHES (SHEIN & SUPPLIERS) =====================
 app.get('/api/batches', (req, res) => {
   const settings = getSettings();
-  const rate = Number(settings.sar_to_yer_rate || 530);
   const batches = db.prepare('SELECT * FROM batches ORDER BY id DESC').all();
   const enriched = batches.map((b) => {
     const items = db
@@ -985,25 +1122,11 @@ app.get('/api/batches', (req, res) => {
         ORDER BY oi.supplier_name, oi.id DESC
       `)
       .all(b.id);
-    const totalSellSar = items.reduce((s, i) => s + Number(i.total_sell_sar || 0), 0);
-    const totalSellYer = items.reduce((s, i) => s + Number(i.total_sell_yer || 0), 0);
-    const totalCostSar = items.reduce((s, i) => s + Number(i.unit_cost_sar || 0) * Number(i.quantity || 1), 0);
-    const netProfitSar = totalSellSar - totalCostSar + Number(b.coupon_discount_sar || 0) - Number(b.extra_shipping_sar || 0);
-    const pieces = items.reduce((s, i) => s + Number(i.quantity || 1), 0);
-    const sortedPieces = items.filter((i) => i.status === 'sorted' || i.status === 'delivered').reduce((s, i) => s + Number(i.quantity || 1), 0);
 
     return {
       ...b,
       items,
-      metrics: {
-        pieces,
-        sortedPieces,
-        totalSellSar: Number(totalSellSar.toFixed(2)),
-        totalSellYer: Math.round(totalSellYer),
-        totalCostSar: Number(totalCostSar.toFixed(2)),
-        netProfitSar: Number(netProfitSar.toFixed(2)),
-        netProfitYer: Math.round(netProfitSar * rate),
-      },
+      metrics: computeBatchMetrics(b, items, settings),
     };
   });
   res.json(enriched);
@@ -1014,7 +1137,16 @@ app.post('/api/batches', (req, res) => {
   const ins = db
     .prepare('INSERT INTO batches (name, source_type, supplier_name, status, notes) VALUES (?, ?, ?, ?, ?)')
     .run(b.name || 'دفعة جديدة', b.source_type || 'shein', b.supplier_name || 'SHEIN', b.status || 'collecting', b.notes || '');
-  res.json(db.prepare('SELECT * FROM batches WHERE id = ?').get(ins.lastInsertRowid));
+  const created = db.prepare('SELECT * FROM batches WHERE id = ?').get(ins.lastInsertRowid);
+  recordAuditLog({
+    entityType: 'batch',
+    entityId: created.id,
+    action: 'created',
+    fromValue: '',
+    toValue: created.status,
+    note: created.name,
+  });
+  res.json(created);
 });
 
 app.patch('/api/batches/:id', (req, res) => {
@@ -1031,7 +1163,27 @@ app.patch('/api/batches/:id', (req, res) => {
   db.prepare('UPDATE batches SET name = ?, status = ?, coupon_discount_sar = ?, extra_shipping_sar = ?, notes = ? WHERE id = ?')
     .run(name, status, coupon, extraShip, notes, id);
 
-  // Propagate batch status to confirmed/active items only — NEVER touch quoted or cancelled items!
+  if (status !== existing.status) {
+    recordAuditLog({
+      entityType: 'batch',
+      entityId: id,
+      action: 'status_change',
+      fromValue: existing.status,
+      toValue: status,
+      note: name,
+    });
+  } else if (coupon !== existing.coupon_discount_sar || extraShip !== existing.extra_shipping_sar) {
+    recordAuditLog({
+      entityType: 'batch',
+      entityId: id,
+      action: 'financials_updated',
+      fromValue: `coupon=${existing.coupon_discount_sar},ship=${existing.extra_shipping_sar}`,
+      toValue: `coupon=${coupon},ship=${extraShip}`,
+      note: name,
+    });
+  }
+
+  // P3-A1: Propagate batch status to confirmed/active items ONLY — NEVER touch quoted or cancelled items!
   if (req.body.propagateStatus && ['ordered', 'shipping', 'arrived', 'completed'].includes(status)) {
     const nextItemStatus = status === 'completed' ? 'delivered' : status;
     if (status === 'completed') {
@@ -1047,9 +1199,37 @@ app.patch('/api/batches/:id', (req, res) => {
 
 app.delete('/api/batches/:id', (req, res) => {
   const id = Number(req.params.id);
+  const existing = db.prepare('SELECT * FROM batches WHERE id = ?').get(id);
   db.prepare('UPDATE order_items SET batch_id = NULL WHERE batch_id = ?').run(id);
   db.prepare('DELETE FROM batches WHERE id = ?').run(id);
+  if (existing) {
+    recordAuditLog({
+      entityType: 'batch',
+      entityId: id,
+      action: 'deleted',
+      fromValue: existing.status,
+      toValue: '',
+      note: existing.name,
+    });
+  }
   res.json({ ok: true });
+});
+
+// ===================== AUDIT LOGS & FINANCIAL REPORTS (P3-C2 & P3-C5) =====================
+app.get('/api/audit-logs', (req, res) => {
+  const entityType = String(req.query.entity_type || '').trim();
+  const entityId = Number(req.query.entity_id || 0);
+  const limit = Number(req.query.limit || 100);
+  res.json(listAuditLogs({ entityType, entityId, limit }));
+});
+
+app.get('/api/reports', (req, res) => {
+  const settings = getSettings();
+  const customers = db.prepare('SELECT * FROM customers').all();
+  const batches = db.prepare('SELECT * FROM batches ORDER BY id DESC').all();
+  const items = db.prepare('SELECT * FROM order_items').all();
+  const payments = db.prepare('SELECT * FROM payments').all();
+  res.json(buildFinancialReports({ customers, batches, items, payments, settings }));
 });
 
 // ===================== ARRIVAL CAMERA BARCODE / SKU SORTER =====================

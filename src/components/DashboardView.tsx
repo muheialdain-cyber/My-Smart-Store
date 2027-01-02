@@ -189,6 +189,25 @@ export default function DashboardView({ data, updatedAt, isFetching, onRefresh, 
         </div>
       </div>
 
+      {/* P3-B5: Human Handoff Alert Banner */}
+      {(stats.needsHumanCount || 0) > 0 && (
+        <div className="bg-rose-50 border border-rose-200 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 text-rose-900">
+            <AlertCircle className="w-5 h-5 text-rose-600 shrink-0" />
+            <div className="text-xs sm:text-sm font-bold">
+              توجد <strong>{stats.needsHumanCount}</strong> محادثة تطلب التحدث معكِ مباشرة (تم إيقاف البوت لها تلقائياً).
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate('chats')}
+            className="bg-rose-600 hover:bg-rose-700 text-white px-4 py-2 rounded-xl text-xs font-extrabold cursor-pointer"
+          >
+            فتح المحادثات والرد الآن ←
+          </button>
+        </div>
+      )}
+
       {/* KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
         <div
@@ -209,7 +228,7 @@ export default function DashboardView({ data, updatedAt, isFetching, onRefresh, 
         </div>
 
         <div
-          onClick={() => onNavigate('batches')}
+          onClick={() => onNavigate('reports')}
           className="bg-white rounded-2xl p-5 border border-slate-100 shadow-sm hover:shadow-md transition cursor-pointer"
         >
           <div className="flex items-center justify-between mb-3">
@@ -221,8 +240,9 @@ export default function DashboardView({ data, updatedAt, isFetching, onRefresh, 
           <div className="text-2xl font-extrabold text-emerald-700">{fmtSar(stats.totalProfitSar)}</div>
           <div className="text-sm font-bold text-emerald-600 mt-0.5">{fmtYer(stats.totalProfitYer)}</div>
           <div className="text-xs text-slate-400 mt-2">
-            تكلفة الشراء: {fmtSar(stats.totalCostSar)}
-            {typeof stats.totalShippingSar === 'number' ? ` • الشحن المحصّل (منفصل): ${fmtSar(stats.totalShippingSar)}` : ''} • {stats.batchesCount} دفعات
+            تكلفة الشراء: {fmtSar(stats.totalCostSar)} • الشحن المحصّل{' '}
+            {settings.include_shipping_in_profit === '1' ? '(ضمن الربح)' : '(منفصل عن الربح)'}:{' '}
+            {fmtSar(stats.totalShippingCollectedSar ?? stats.totalShippingSar ?? 0)} • {stats.batchesCount} دفعات
           </div>
         </div>
 
