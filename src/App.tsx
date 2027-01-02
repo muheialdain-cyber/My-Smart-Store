@@ -18,6 +18,8 @@ import {
   Smartphone,
   RefreshCw,
   AlertTriangle,
+  Kanban,
+  BarChart3,
 } from 'lucide-react';
 import { DashboardData } from './types';
 import { apiFetch, isPureLocalRuntime } from './api';
@@ -27,10 +29,12 @@ import { invalidateStoreQueries, queryClient } from './queryClient';
 import DashboardView from './components/DashboardView';
 import ChatsView from './components/ChatsView';
 import CustomersView from './components/CustomersView';
+import OrdersPipelineView from './components/OrdersPipelineView';
 import SheinPricerView from './components/SheinPricerView';
 import CatalogView from './components/CatalogView';
 import BatchesView from './components/BatchesView';
 import SorterView from './components/SorterView';
+import ReportsView from './components/ReportsView';
 import SettingsView from './components/SettingsView';
 import DownloadModal from './components/DownloadModal';
 import WelcomeMigrationModal, { WELCOME_DONE_KEY } from './components/WelcomeMigrationModal';
@@ -39,10 +43,12 @@ const NAV_ITEMS = [
   { id: 'dashboard', label: 'الرئيسية', icon: LayoutDashboard },
   { id: 'chats', label: 'المحادثات والأرشيف', icon: MessageSquare },
   { id: 'customers', label: 'سلال الزبونات والفواتير', icon: Users },
+  { id: 'pipeline', label: 'لوحة مراحل الطلبات', icon: Kanban },
   { id: 'shein', label: 'تسعير شي إن (الأحمر)', icon: Calculator },
   { id: 'catalog', label: 'كتالوج التجار المحليين', icon: Store },
   { id: 'batches', label: 'مجمّع الدفعات والأرباح', icon: Layers },
   { id: 'sorter', label: 'ماسح الفرز بالكاميرا', icon: ScanLine },
+  { id: 'reports', label: 'التقارير والأرباح', icon: BarChart3 },
   { id: 'settings', label: 'ربط واتساب والإعدادات', icon: Settings },
 ];
 
@@ -335,10 +341,12 @@ export default function App() {
           )}
           {tab === 'chats' && <ChatsView onGlobalRefresh={refreshGlobal} />}
           {tab === 'customers' && <CustomersView onGlobalRefresh={refreshGlobal} />}
+          {tab === 'pipeline' && <OrdersPipelineView onGlobalRefresh={refreshGlobal} />}
           {tab === 'shein' && <SheinPricerView onGlobalRefresh={refreshGlobal} />}
           {tab === 'catalog' && <CatalogView onGlobalRefresh={refreshGlobal} />}
           {tab === 'batches' && <BatchesView onGlobalRefresh={refreshGlobal} />}
           {tab === 'sorter' && <SorterView onGlobalRefresh={refreshGlobal} />}
+          {tab === 'reports' && <ReportsView />}
           {tab === 'settings' && (
             <SettingsView
               onGlobalRefresh={refreshGlobal}

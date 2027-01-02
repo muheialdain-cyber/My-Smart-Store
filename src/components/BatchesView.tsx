@@ -13,10 +13,12 @@ import {
   CheckCircle2,
   Pencil,
   Trash2,
+  History,
 } from 'lucide-react';
-import { Batch } from '../types';
+import { Batch, AuditLogEntry } from '../types';
 import { apiFetch, fmtSar, fmtYer, BATCH_STATUS_META, STATUS_META, copyTextSafe } from '../api';
 import { invalidateStoreQueries } from '../queryClient';
+import { formatLocalDateTimeDisplay } from '../utils/dateTime';
 import PageRefreshBar from './PageRefreshBar';
 import { useToast } from './ToastProvider';
 
@@ -32,11 +34,18 @@ export default function BatchesView({ onGlobalRefresh }: Props) {
   const [copiedId, setCopiedId] = useState<string>('');
   const [busyBatchId, setBusyBatchId] = useState<number | null>(null);
   const [submittingModal, setSubmittingModal] = useState(false);
+  const [auditBatchId, setAuditBatchId] = useState<number | null>(null);
 
   const batchesQuery = useQuery({
     queryKey: ['batches'],
     queryFn: () => apiFetch<Batch[]>('/api/batches'),
     refetchInterval: 10000,
+  });
+
+  const batchAuditQuery = useQuery({
+    queryKey: ['audit-logs', 'batch', auditBatchId],
+    queryFn: () => apiFetch<AuditLogEntry[]>(`/api/audit-logs?entity_type=batch&entity_id=${auditBatchId}&limit=30`),
+    enabled: Boolean(auditBatchId),
   });
 
   const batches = batchesQuery.data || [];
@@ -222,6 +231,19 @@ export default function BatchesView({ onGlobalRefresh }: Props) {
                     </button>
                     <button
                       type="button"
+                      onClick={() => setAuditBatchId(auditBatchId === b.id ? null : b.id)}
+                      className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] font-bold cursor-pointer ${
+                        auditBatchId === b.id
+                          ? 'bg-indigo-600 text-white border-indigo-600'
+                          : 'bg-white border-slate-200 hover:bg-slate-100 text-slate-600'
+                      }`}
+                      title="سجل تغييرات الدفعة"
+                    >
+                      <History className="w-3.5 h-3.5" />
+                      السجل
+                    </button>
+                    <button
+                      type="button"
                       disabled={isBusy}
                       onClick={() => deleteBatch(b)}
                       className="p-1.5 rounded-lg bg-red-50 hover:bg-red-100 text-red-600 cursor-pointer disabled:opacity-50"
@@ -290,7 +312,7 @@ export default function BatchesView({ onGlobalRefresh }: Props) {
               </div>
 
               {/* Financial & Coupon Profit Bar */}
-              <div className="p-4 bg-gradient-to-l from-emerald-50/70 to-white border-b border-slate-100 grid grid-cols-2 lg:grid-cols-5 gap-3 text-xs">
+              <div className="p-4 bg-gradient-to-l from-emerald-50/70 to-white border-b border-slate-100 grid grid-cols-2 lg:grid-cols-6 gap-3 text-xs">
                 <div>
                   <div className="text-slate-500">إجمالي بيع الزبونات</div>
                   <div className="font-extrabold text-sm text-slate-900">{fmtSar(b.metrics.totalSellSar)}</div>
@@ -299,6 +321,12 @@ export default function BatchesView({ onGlobalRefresh }: Props) {
                 <div>
                   <div className="text-slate-500">تكلفة الشراء</div>
                   <div className="font-extrabold text-sm text-slate-700">{fmtSar(b.metrics.totalCostSar)}</div>
+                </div>
+                <div>
+                  <div className="text-slate-500">الشحن المحصّل (منفصل)</div>
+                  <div className="font-extrabold text-sm text-amber-700">
+                    {fmtSar(b.metrics.totalShippingCollectedSar || 0)}
+                  </div>
                 </div>
                 <div>
                   <label className="block text-slate-500 mb-0.5">خصم كوبون شي إن (+ربح ر.س)</label>
@@ -333,6 +361,36 @@ export default function BatchesView({ onGlobalRefresh }: Props) {
                   <div className="text-[11px] font-bold text-emerald-100">{fmtYer(b.metrics.netProfitYer)}</div>
                 </div>
               </div>
+
+              {/* P3-C2: Expandable Batch Audit History */}
+              {auditBatchId === b.id && (
+                <div className="px-5 py-3 bg-indigo-50/40 border-b border-indigo-100 space-y-2">
+                  <div className="text-xs font-extrabold text-indigo-900 flex items-center gap-1.5">
+                    <History className="w-3.5 h-3.5" />
+                    سجل تغييرات الدفعة مع الوقت
+                  </div>
+                  {batchAuditQuery.isFetching ? (
+                    <div className="text-xs text-slate-400">جاري تحميل السجل...</div>
+                  ) : (batchAuditQuery.data || []).length === 0 ? (
+                    <div className="text-xs text-slate-400">لا توجد تغييرات مسجّلة لهذه الدفعة بعد.</div>
+                  ) : (
+                    <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                      {(batchAuditQuery.data || []).map((log) => (
+                        <div
+                          key={log.id}
+                          className="text-[11px] bg-white rounded-lg border border-indigo-100 px-3 py-1.5 flex flex-wrap items-center justify-between gap-2"
+                        >
+                          <span className="font-bold text-slate-800">
+                            {log.note ||
+                              `${log.action}${log.from_value || log.to_value ? `: ${log.from_value || '—'} ← ${log.to_value || '—'}` : ''}`}
+                          </span>
+                          <span className="text-slate-400">{formatLocalDateTimeDisplay(log.created_at)}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* Grouped by Supplier Order Sheets */}
               <div className="p-5 space-y-4">

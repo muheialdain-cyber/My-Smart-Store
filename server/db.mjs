@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { computeCustomerTotals } from '../shared/accounting.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT_DIR = path.resolve(__dirname, '..');
@@ -146,6 +147,10 @@ function ensureColumn(table, column, definition) {
 ensureColumn('customers', 'contact_type', "TEXT DEFAULT 'customer'");
 ensureColumn('customers', 'classification_source', "TEXT DEFAULT 'auto'");
 ensureColumn('customers', 'unread_count', 'INTEGER DEFAULT 0');
+ensureColumn('customers', 'needs_human', 'INTEGER DEFAULT 0');
+ensureColumn('order_items', 'exchange_rate_used', 'REAL DEFAULT 0');
+ensureColumn('payments', 'original_amount', 'REAL DEFAULT 0');
+ensureColumn('payments', 'exchange_rate_used', 'REAL DEFAULT 0');
 ensureColumn('messages', 'media_name', "TEXT DEFAULT ''");
 ensureColumn('messages', 'media_mime', "TEXT DEFAULT ''");
 ensureColumn('messages', 'wa_msg_id', "TEXT DEFAULT ''");
@@ -157,6 +162,20 @@ ensureColumn('messages', 'original_body', "TEXT DEFAULT ''");
 ensureColumn('messages', 'edit_history_json', "TEXT DEFAULT ''");
 ensureColumn('messages', 'is_history', 'INTEGER DEFAULT 0');
 ensureColumn('messages', 'send_error', "TEXT DEFAULT ''");
+
+db.exec(`
+CREATE TABLE IF NOT EXISTS audit_logs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  entity_type TEXT NOT NULL,
+  entity_id INTEGER NOT NULL,
+  action TEXT NOT NULL,
+  from_value TEXT DEFAULT '',
+  to_value TEXT DEFAULT '',
+  note TEXT DEFAULT '',
+  created_at TEXT DEFAULT (datetime('now','localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_entity ON audit_logs(entity_type, entity_id);
+`);
 
 // Safe schema migration: if an older wasita.db had inline `phone TEXT UNIQUE NOT NULL`, convert to partial unique index
 // so multiple @lid contacts with empty phone='' can coexist safely without losing any existing rows.
@@ -559,6 +578,40 @@ export function getActiveBatch(sourceType = 'shein', supplierName = 'SHEIN') {
   return batch;
 }
 
+export function recordAuditLog({ entityType, entityId, action, fromValue = '', toValue = '', note = '' }) {
+  try {
+    db.prepare(
+      `INSERT INTO audit_logs (entity_type, entity_id, action, from_value, to_value, note, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      String(entityType || ''),
+      Number(entityId || 0),
+      String(action || ''),
+      String(fromValue ?? ''),
+      String(toValue ?? ''),
+      String(note || ''),
+      formatLocalDateTime(Date.now())
+    );
+  } catch {
+    // non-fatal audit log error
+  }
+}
+
+export function listAuditLogs({ entityType = '', entityId = 0, limit = 100 } = {}) {
+  const safeLimit = Math.max(1, Math.min(500, Number(limit || 100)));
+  if (entityType && Number(entityId) > 0) {
+    return db
+      .prepare('SELECT * FROM audit_logs WHERE entity_type = ? AND entity_id = ? ORDER BY id DESC LIMIT ?')
+      .all(entityType, Number(entityId), safeLimit);
+  }
+  if (entityType) {
+    return db
+      .prepare('SELECT * FROM audit_logs WHERE entity_type = ? ORDER BY id DESC LIMIT ?')
+      .all(entityType, safeLimit);
+  }
+  return db.prepare('SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?').all(safeLimit);
+}
+
 export function getCustomerSummary(customerId) {
   const customer = db.prepare('SELECT * FROM customers WHERE id = ?').get(customerId);
   if (!customer) return null;
@@ -572,48 +625,13 @@ export function getCustomerSummary(customerId) {
     .all(customerId);
 
   const settings = getSettings();
-  const rate = Number(settings.sar_to_yer_rate || 530);
-
-  let totalSar = 0;
-  let totalYer = 0;
-  let confirmedCount = 0;
-  let sortedCount = 0;
-  for (const it of items) {
-    if (it.status !== 'quoted') {
-      totalSar += Number(it.total_sell_sar || 0);
-      totalYer += Number(it.total_sell_yer || 0);
-      confirmedCount += Number(it.quantity || 1);
-      if (it.status === 'sorted' || it.status === 'delivered') {
-        sortedCount += Number(it.quantity || 1);
-      }
-    }
-  }
-
-  let paidSar = 0;
-  let paidYer = 0;
-  for (const p of payments) {
-    paidSar += Number(p.amount_sar || 0);
-    paidYer += Number(p.amount_yer || 0);
-  }
-
-  const remainingSar = Math.max(0, Number((totalSar - paidSar).toFixed(2)));
-  const remainingYer = Math.max(0, Math.round(totalYer - paidYer));
+  const totals = computeCustomerTotals(items, payments, settings);
 
   return {
     ...customer,
     items,
     payments,
-    totals: {
-      confirmed_count: confirmedCount,
-      sorted_count: sortedCount,
-      total_sar: Number(totalSar.toFixed(2)),
-      total_yer: Math.round(totalYer),
-      paid_sar: Number(paidSar.toFixed(2)),
-      paid_yer: Math.round(paidYer),
-      remaining_sar: remainingSar,
-      remaining_yer: remainingYer,
-      sar_to_yer_rate: rate,
-    },
+    totals,
   };
 }
 

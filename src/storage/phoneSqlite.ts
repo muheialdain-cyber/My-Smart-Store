@@ -3,6 +3,7 @@ import { CapacitorSQLite, SQLiteConnection, SQLiteDBConnection, capSQLiteSet } f
 import { Filesystem, Directory } from '@capacitor/filesystem';
 import { Share } from '@capacitor/share';
 import {
+  AuditLogEntry,
   AutoBackupEntry,
   Batch,
   CatalogItem,
@@ -35,6 +36,7 @@ export interface PhoneStoreState {
   items: OrderItem[];
   payments: Payment[];
   messages: ChatMessage[];
+  auditLogs?: AuditLogEntry[];
   autoBackups: Array<{
     id: string;
     kind: 'daily' | 'pre_restore';
@@ -79,6 +81,7 @@ export function createEmptyPhoneState(): PhoneStoreState {
     items: [],
     payments: [],
     messages: [],
+    auditLogs: [],
     autoBackups: [],
   };
 }
@@ -152,10 +155,12 @@ async function openNativeSqlite(): Promise<SQLiteDBConnection> {
     CREATE TABLE IF NOT EXISTS order_items (id INTEGER PRIMARY KEY, customer_id INTEGER NOT NULL, json TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS payments (id INTEGER PRIMARY KEY, customer_id INTEGER NOT NULL, json TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY, customer_id INTEGER NOT NULL, wa_msg_id TEXT NOT NULL, json TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS audit_logs (id INTEGER PRIMARY KEY, entity_type TEXT NOT NULL, entity_id INTEGER NOT NULL, json TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS auto_backups (id TEXT PRIMARY KEY, kind TEXT NOT NULL, exported_at TEXT NOT NULL, json TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS idx_phone_msgs_wa_id ON messages(wa_msg_id);
     CREATE INDEX IF NOT EXISTS idx_phone_cust_phone ON customers(phone);
     CREATE INDEX IF NOT EXISTS idx_phone_cust_jid ON customers(jid);
+    CREATE INDEX IF NOT EXISTS idx_phone_audit_entity ON audit_logs(entity_type, entity_id);
   `);
   return sqliteDb;
 }
@@ -191,6 +196,7 @@ async function loadFromNativeSqlite(db: SQLiteDBConnection): Promise<PhoneStoreS
   st.items = parseRows<OrderItem>((await db.query('SELECT json FROM order_items ORDER BY id ASC;')).values || []);
   st.payments = parseRows<Payment>((await db.query('SELECT json FROM payments ORDER BY id ASC;')).values || []);
   st.messages = parseRows<ChatMessage>((await db.query('SELECT json FROM messages ORDER BY id ASC;')).values || []);
+  st.auditLogs = parseRows<AuditLogEntry>((await db.query('SELECT json FROM audit_logs ORDER BY id DESC LIMIT 400;')).values || []);
   const abRows = (await db.query('SELECT json FROM auto_backups ORDER BY exported_at DESC;')).values || [];
   st.autoBackups = parseRows(abRows);
   return st;
@@ -206,6 +212,7 @@ async function persistFullStateToNativeSqlite(db: SQLiteDBConnection, st: PhoneS
     { statement: 'DELETE FROM order_items;', values: [] },
     { statement: 'DELETE FROM payments;', values: [] },
     { statement: 'DELETE FROM messages;', values: [] },
+    { statement: 'DELETE FROM audit_logs;', values: [] },
     { statement: 'DELETE FROM auto_backups;', values: [] },
     { statement: 'INSERT INTO meta (key, value) VALUES (?, ?);', values: ['nextId', String(st.nextId)] },
   ];
@@ -251,6 +258,12 @@ async function persistFullStateToNativeSqlite(db: SQLiteDBConnection, st: PhoneS
     set.push({
       statement: 'INSERT INTO messages (id, customer_id, wa_msg_id, json) VALUES (?, ?, ?, ?);',
       values: [m.id, m.customer_id, m.wa_msg_id || '', JSON.stringify(m)],
+    });
+  }
+  for (const al of (st.auditLogs || []).slice(0, 400)) {
+    set.push({
+      statement: 'INSERT INTO audit_logs (id, entity_type, entity_id, json) VALUES (?, ?, ?, ?);',
+      values: [al.id, al.entity_type, al.entity_id, JSON.stringify(al)],
     });
   }
   for (const ab of st.autoBackups) {

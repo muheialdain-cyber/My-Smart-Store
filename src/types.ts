@@ -196,9 +196,80 @@ export interface Batch {
     totalSellYer: number;
     totalCostSar: number;
     totalShippingSar?: number;
+    totalShippingCollectedSar?: number;
     netProfitSar: number;
     netProfitYer: number;
   };
+}
+
+export interface AuditLogEntry {
+  id: number;
+  entity_type: string;
+  entity_id: number;
+  action: string;
+  from_value: string;
+  to_value: string;
+  note: string;
+  created_at: string;
+}
+
+export interface FinancialReportsData {
+  summary: {
+    totalPieces: number;
+    totalRevenueSar: number;
+    totalRevenueYer: number;
+    totalCostSar: number;
+    totalShippingCollectedSar: number;
+    totalShippingCollectedYer: number;
+    totalProfitSar: number;
+    totalProfitYer: number;
+    totalPaidSar: number;
+    totalPaidYer: number;
+    totalRemainingSar: number;
+    totalRemainingYer: number;
+    includeShippingInProfit: boolean;
+  };
+  includeShippingInProfit: boolean;
+  customerBalances: Array<{
+    customer_id: number;
+    bag_number: number | null;
+    name: string;
+    phone: string;
+    pieces: number;
+    total_sar: number;
+    total_yer: number;
+    paid_sar: number;
+    paid_yer: number;
+    remaining_sar: number;
+    remaining_yer: number;
+  }>;
+  batchProfits: Array<{
+    batch_id: number;
+    name: string;
+    status: string;
+    created_at: string;
+    pieces: number;
+    total_sell_sar: number;
+    total_sell_yer: number;
+    total_cost_sar: number;
+    shipping_collected_sar: number;
+    coupon_discount_sar: number;
+    extra_shipping_sar: number;
+    net_profit_sar: number;
+    net_profit_yer: number;
+  }>;
+  monthlyProfits: Array<{
+    month: string;
+    pieces: number;
+    revenue_sar: number;
+    revenue_yer: number;
+    cost_sar: number;
+    shipping_collected_sar: number;
+    coupon_discount_sar: number;
+    extra_shipping_sar: number;
+    net_profit_sar: number;
+    net_profit_yer: number;
+  }>;
 }
 
 export interface SettingsMap {
@@ -246,11 +317,14 @@ export interface DashboardData {
     store_name: string;
     sar_to_yer_rate: number;
     bot_mode: string;
+    default_display_currency?: string;
+    include_shipping_in_profit?: string;
     has_gemini_key: boolean;
   };
   stats: {
     customersCount: number;
     suppliersCount?: number;
+    needsHumanCount?: number;
     totalPieces: number;
     pendingDrafts: number;
     quotedItems: number;
@@ -262,6 +336,9 @@ export interface DashboardData {
     totalRevenueYer: number;
     totalCostSar: number;
     totalShippingSar?: number;
+    totalShippingCollectedSar?: number;
+    totalShippingCollectedYer?: number;
+    includeShippingInProfit?: boolean;
     totalProfitSar: number;
     totalProfitYer: number;
     totalPaidSar: number;

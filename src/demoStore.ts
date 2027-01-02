@@ -20,16 +20,37 @@ import {
   sendNativeWhatsAppMessage,
   fetchNativeMediaAsBase64,
   restoreNativeMediaFile,
+  syncNativeAutoReplyConfig,
   IncomingNativeMessage,
 } from './nativeWhatsApp';
 import { parseWhatsAppExportText } from './utils/whatsappExportParser';
 import { classifyContactFromContent, ContactType } from './utils/contactClassifier';
 import {
   analyzeProductWithGeminiClient,
-  matchCatalogSmart,
   buildSheinSearchUrl,
   GeminiProductAnalysis,
 } from './utils/geminiClient';
+import {
+  calculateSheinPricing,
+  computeCustomerTotals,
+  computeBatchMetrics,
+  computeDashboardFinancials,
+  normalizePaymentAmounts,
+  buildQuoteReplyAr,
+  buildInvoiceTextAr,
+  buildOrderStatusReplyAr,
+  buildFinancialReports,
+  formatDualPrice,
+  isValidConfirmedPrice,
+} from '../shared/accounting.mjs';
+import {
+  matchCatalogSmart,
+  detectCustomerIntent,
+  buildNumberedOptionsReplyAr,
+  buildHumanHandoffReplyAr,
+  buildRejectionReplyAr,
+  buildAmbiguousConfirmReplyAr,
+} from '../shared/botNlu.mjs';
 import {
   PhoneStoreState,
   PHONE_SECRET_KEYS,
@@ -94,6 +115,24 @@ function formatDateLocal(d: Date): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
+function pushPhoneAuditLog(
+  st: PhoneStoreState,
+  entry: { entityType: string; entityId: number; action: string; fromValue?: string; toValue?: string; note?: string }
+) {
+  if (!Array.isArray(st.auditLogs)) st.auditLogs = [];
+  st.auditLogs.unshift({
+    id: ++st.nextId,
+    entity_type: entry.entityType,
+    entity_id: entry.entityId,
+    action: entry.action,
+    from_value: String(entry.fromValue ?? ''),
+    to_value: String(entry.toValue ?? ''),
+    note: String(entry.note ?? ''),
+    created_at: nowStr(),
+  });
+  if (st.auditLogs.length > 400) st.auditLogs = st.auditLogs.slice(0, 400);
+}
+
 function nextBagNum(st: PhoneStoreState) {
   return Math.max(0, ...st.customers.map((x) => Number(x.bag_number || 0))) + 1;
 }
@@ -128,37 +167,13 @@ function reclassifyLocalContact(
   c.updated_at = nowStr();
 }
 
-function roundYer(amount: number, step: number) {
-  if (step <= 1) return Math.round(amount);
-  return Math.round(amount / step) * step;
-}
-
 function calcPricing(st: PhoneStoreState, redPrice: number, sourceCurrency = 'SAR', quantity = 1) {
-  const s = st.settings;
-  const sarToYer = Number(s.sar_to_yer_rate || 530);
-  const usdToSar = Number(s.usd_to_sar_rate || 3.75);
-  const commVal = Number(s.shein_commission_value || 15);
-  const shipping = Number(s.shein_shipping_per_item_sar || 8);
-  const step = Number(s.round_yer_to || 100);
-  const redSar = sourceCurrency === 'USD' ? redPrice * usdToSar : redPrice;
-  const commSar = s.shein_commission_type === 'fixed' ? commVal : (redSar * commVal) / 100;
-  const unitSellSar = Number((redSar + commSar + shipping).toFixed(2));
-  const unitSellYer = roundYer(unitSellSar * sarToYer, step);
-  const qty = Math.max(1, quantity);
-  return {
-    original_price_sar: Number(redSar.toFixed(2)),
-    red_price_sar: Number(redSar.toFixed(2)),
-    commission_sar: Number(commSar.toFixed(2)),
-    shipping_sar: shipping,
-    unit_cost_sar: Number(redSar.toFixed(2)),
-    unit_sell_sar: unitSellSar,
-    unit_sell_yer: unitSellYer,
-    total_sell_sar: Number((unitSellSar * qty).toFixed(2)),
-    total_sell_yer: roundYer(unitSellSar * qty * sarToYer, step),
-    net_profit_sar: Number((commSar * qty).toFixed(2)),
-    net_profit_yer: roundYer(commSar * qty * sarToYer, step),
-    quantity: qty,
-  };
+  return calculateSheinPricing({
+    redPrice,
+    sourceCurrency,
+    quantity,
+    settings: st.settings,
+  });
 }
 
 function customerSummary(st: PhoneStoreState, id: number): Customer | null {
@@ -168,28 +183,12 @@ function customerSummary(st: PhoneStoreState, id: number): Customer | null {
     .filter((i) => i.customer_id === id && i.status !== 'cancelled')
     .sort((a, b) => b.id - a.id);
   const payments = st.payments.filter((p) => p.customer_id === id).sort((a, b) => b.id - a.id);
-  const active = items.filter((i) => i.status !== 'quoted');
-  const totalSar = active.reduce((s, i) => s + Number(i.total_sell_sar || 0), 0);
-  const totalYer = active.reduce((s, i) => s + Number(i.total_sell_yer || 0), 0);
-  const paidSar = payments.reduce((s, p) => s + Number(p.amount_sar || 0), 0);
-  const paidYer = payments.reduce((s, p) => s + Number(p.amount_yer || 0), 0);
+  const totals = computeCustomerTotals(items, payments, st.settings);
   return {
     ...c,
     items,
     payments,
-    totals: {
-      confirmed_count: active.reduce((s, i) => s + i.quantity, 0),
-      sorted_count: active
-        .filter((i) => i.status === 'sorted' || i.status === 'delivered')
-        .reduce((s, i) => s + i.quantity, 0),
-      total_sar: Number(totalSar.toFixed(2)),
-      total_yer: Math.round(totalYer),
-      paid_sar: Number(paidSar.toFixed(2)),
-      paid_yer: Math.round(paidYer),
-      remaining_sar: Math.max(0, Number((totalSar - paidSar).toFixed(2))),
-      remaining_yer: Math.max(0, Math.round(totalYer - paidYer)),
-      sar_to_yer_rate: Number(st.settings.sar_to_yer_rate || 530),
-    },
+    totals,
   };
 }
 
@@ -541,17 +540,27 @@ export async function ingestIncomingPhoneMessage(incoming: IncomingNativeMessage
 
     if (dir === 'in' && !isHist) {
       c.unread_count = Number(c.unread_count || 0) + 1;
+      if (incoming.needsHuman) {
+        c.needs_human = 1;
+        c.ai_enabled = 0;
+      }
     }
 
     // P1-A8: Owner's own live outgoing message from WhatsApp pauses bot for this chat
     if (dir === 'out') {
-      if (!isHist) {
+      if (!isHist && !incoming.bgReplied) {
         c.ai_enabled = 0;
       }
       return { inserted: true as const, shouldRunBot: false as const };
     }
 
-    if (isHist || (c.contact_type || 'customer') !== 'customer' || st.settings.bot_mode === 'manual' || !c.ai_enabled) {
+    if (
+      isHist ||
+      incoming.bgReplied ||
+      (c.contact_type || 'customer') !== 'customer' ||
+      st.settings.bot_mode === 'manual' ||
+      !c.ai_enabled
+    ) {
       return { inserted: true as const, shouldRunBot: false as const };
     }
 
@@ -620,12 +629,40 @@ export async function ingestIncomingPhoneMessage(incoming: IncomingNativeMessage
     let analysisObj: Record<string, any> = {};
     const skuMatch = text.match(/\b(s[a-z]\d{8,14})\b/i);
     const sheinLinkMatch = text.match(/https?:\/\/[^\s]*shein\.[^\s]+/i);
-    const sizeMatch =
-      text.match(/\b(XXS|XS|S|M|L|XL|XXL|2XL|3XL|4XL|3[5-9]|4[0-4])\b/i) ||
-      text.match(/(سمول|ميديم|لارج|اكس لارج|فري سايز)/i);
-    const colorMatch = text.match(
-      /(أسود|اسود|أبيض|ابيض|بيج|وردي|أحمر|احمر|كحلي|أزرق|ازرق|أخضر|اخضر|بني|رمادي|ذهبي|فضي|موف|عنابي)/i
-    );
+
+    const lastQuotedAny = [...st.items].reverse().find((i) => i.customer_id === c.id && i.status === 'quoted');
+    let pendingOptions: any[] = [];
+    const custMsgs = st.messages.filter((m) => m.customer_id === c.id);
+    for (let i = custMsgs.length - 1; i >= 0; i--) {
+      if (custMsgs[i].direction === 'out' && custMsgs[i].ai_analysis_json) {
+        try {
+          const parsed = JSON.parse(custMsgs[i].ai_analysis_json);
+          if (Array.isArray(parsed?.pending_options) && parsed.pending_options.length > 0) {
+            pendingOptions = parsed.pending_options;
+          }
+        } catch {
+          // ignore
+        }
+        break;
+      }
+    }
+
+    const nlu = detectCustomerIntent(text, {
+      pendingOptions,
+      hasQuotedItem: Boolean(lastQuotedAny),
+    });
+
+    let intent = nlu.intent;
+    if (intent === 'general_chat' && geminiResult?.intent) {
+      intent = geminiResult.intent as any;
+    }
+    if (intent === 'general_chat' && (sheinLinkMatch || skuMatch || incoming.mediaUrl)) {
+      intent = 'price_inquiry';
+    }
+
+    const detSize = geminiResult?.size || nlu.attrs.size || '';
+    const detColor = geminiResult?.color || nlu.attrs.color || '';
+    const detQty = Math.max(1, Number(geminiResult?.quantity || nlu.attrs.quantity || 1));
 
     const combinedSearchQuery = [
       text,
@@ -636,41 +673,67 @@ export async function ingestIncomingPhoneMessage(incoming: IncomingNativeMessage
     ]
       .filter(Boolean)
       .join(' ');
-    const { bestMatch: localCatMatch, candidates: catCandidates } = matchCatalogSmart(combinedSearchQuery, st.catalog);
+    const {
+      bestMatch: localCatMatch,
+      candidates: catCandidates,
+      ambiguous: catalogAmbiguous,
+    } = matchCatalogSmart(combinedSearchQuery, st.catalog);
+
+    let selectedFromOptions: CatalogItem | null = null;
+    if (intent === 'select_option' && nlu.optionIndex !== null && pendingOptions[nlu.optionIndex]) {
+      const optId = Number(pendingOptions[nlu.optionIndex].id);
+      selectedFromOptions = st.catalog.find((x) => x.id === optId) || null;
+    }
+
     const cat =
+      selectedFromOptions ||
       (geminiResult?.matched_catalog_id
         ? st.catalog.find((x) => x.id === Number(geminiResult!.matched_catalog_id))
-        : null) || localCatMatch;
+        : null) ||
+      localCatMatch;
 
-    const intent =
-      geminiResult?.intent ||
-      (/(كم حساب|فاتور|الباقي|المتبقي)/.test(text)
-        ? 'check_balance'
-        : /(وين طلب|متى توصل|حالة)/.test(text)
-        ? 'order_status'
-        : /(اعتمد|أضيف|ضيفي|خذيه|سجلي)/.test(text)
-        ? 'confirm_order'
-        : sheinLinkMatch || skuMatch || incoming.mediaUrl || cat
-        ? 'price_inquiry'
-        : 'general_chat');
-
-    const detSize = geminiResult?.size || (sizeMatch ? sizeMatch[1].toUpperCase() : '');
-    const detColor = geminiResult?.color || (colorMatch ? colorMatch[1] : '');
-    const detQty = Math.max(1, Number(geminiResult?.quantity || 1));
-
-    if (intent === 'check_balance') {
+    if (intent === 'needs_human') {
+      c.ai_enabled = 0;
+      c.needs_human = 1;
+      c.updated_at = nowStr();
+      pushPhoneAuditLog(st, {
+        entityType: 'customer',
+        entityId: c.id,
+        action: 'human_handoff',
+        fromValue: 'ai_enabled=1',
+        toValue: 'ai_enabled=0,needs_human=1',
+        note: text.slice(0, 140),
+      });
+      analysisObj = { intent: 'needs_human', human_handoff: true };
+      reply = buildHumanHandoffReplyAr(st.settings);
+    } else if (intent === 'reject_order') {
+      analysisObj = { intent: 'reject_order', negated: true };
+      reply = buildRejectionReplyAr(st.settings);
+    } else if (intent === 'ambiguous_confirm') {
+      analysisObj = { intent: 'ambiguous_confirm', quoted_item_id: lastQuotedAny?.id || null };
+      reply = buildAmbiguousConfirmReplyAr(lastQuotedAny, st.settings);
+    } else if (intent === 'check_balance') {
       const sum = customerSummary(st, c.id)!;
-      reply = `🧾 حسابك يا ${c.name} (كيس #${c.bag_number}):\nالإجمالي: ${sum.totals!.total_sar} ر.س (${sum.totals!.total_yer.toLocaleString('en-US')} ر.ي)\nالمدفوع: ${sum.totals!.paid_sar} ر.س\nالمتبقي: *${sum.totals!.remaining_sar} ر.س (${sum.totals!.remaining_yer.toLocaleString('en-US')} ر.ي)* 🌸`;
+      analysisObj = { intent: 'check_balance' };
+      reply = buildInvoiceTextAr(sum, st.settings);
     } else if (intent === 'order_status') {
-      reply = `أهلاً ${c.name} 🌸 طلباتك مسجلة في الكيس رقم #${c.bag_number} وجاري متابعتها وتحديث حالتها أولاً بأول ✨`;
+      const sum = customerSummary(st, c.id)!;
+      analysisObj = { intent: 'order_status' };
+      reply = buildOrderStatusReplyAr(sum, st.settings);
     } else if (intent === 'confirm_order') {
       const lastQuoted = [...st.items]
         .reverse()
-        .find((i) => i.customer_id === c.id && i.status === 'quoted' && i.unit_sell_sar > 0);
+        .find((i) => i.customer_id === c.id && i.status === 'quoted' && isValidConfirmedPrice(i.unit_sell_sar, i.unit_sell_yer));
       if (lastQuoted) {
         lastQuoted.status = 'confirmed';
         if (detSize) lastQuoted.size = detSize;
         if (detColor) lastQuoted.color = detColor;
+        if (detQty > 1) {
+          lastQuoted.quantity = detQty;
+          lastQuoted.total_sell_sar = Number((lastQuoted.unit_sell_sar * detQty).toFixed(2));
+          lastQuoted.total_sell_yer = Math.round(lastQuoted.unit_sell_yer * detQty);
+        }
+        lastQuoted.exchange_rate_used = lastQuoted.exchange_rate_used || rate;
         let batch = st.batches.find((b) => b.source_type === lastQuoted.source_type && b.status === 'collecting');
         if (!batch) {
           const bNum = st.batches.length + 1;
@@ -698,48 +761,84 @@ export async function ingestIncomingPhoneMessage(incoming: IncomingNativeMessage
           st.batches.unshift(batch);
         }
         lastQuoted.batch_id = batch.id;
+        pushPhoneAuditLog(st, {
+          entityType: 'order_item',
+          entityId: lastQuoted.id,
+          action: 'status_change',
+          fromValue: 'quoted',
+          toValue: 'confirmed',
+          note: `تأكيد عبر واتساب: ${lastQuoted.title}`,
+        });
         const sum = customerSummary(st, c.id)!;
-        reply = `تم اعتماد وإضافة *${lastQuoted.title}* إلى سلتك يا ${c.name} ✅🌸\n🧾 إجمالي سلتك الآن (${sum.totals!.confirmed_count} قطع): *${sum.totals!.total_sar} ر.س (${sum.totals!.total_yer.toLocaleString('en-US')} ر.ي)*\n🔖 رقم كيسك: *#${c.bag_number}*`;
+        analysisObj = { intent: 'confirm_order', confirmed_item_id: lastQuoted.id };
+        reply = `تم اعتماد وإضافة *${lastQuoted.title}* إلى سلتك في *${st.settings.store_name}* يا ${c.name} ✅🌸\n🧾 إجمالي سلتك الآن (${sum.totals!.confirmed_count} قطع): *${formatDualPrice(sum.totals!.total_sar, sum.totals!.total_yer, st.settings)}*\n🔖 رقم كيسك: *#${c.bag_number}*`;
       } else {
         reply = `وصلني تأكيدك يا ${c.name} 🌸 يرجى التأكد من تسعير القطعة أولاً وسنضيفها لسلتك فوراً (كيس #${c.bag_number}) ✨`;
       }
-    } else if (cat && Number(cat.sell_sar || 0) > 0) {
-      const qItem: OrderItem = {
-        id: ++st.nextId,
-        customer_id: c.id,
-        batch_id: null,
-        source_type: 'supplier',
-        supplier_name: cat.supplier_name,
-        title: cat.title,
-        sku: cat.sku,
-        product_url: '',
-        image_url: cat.image_url || incoming.mediaUrl || '',
-        size: detSize,
-        color: detColor,
-        quantity: detQty,
-        original_price_sar: cat.sell_sar,
-        red_price_sar: cat.cost_sar,
-        commission_sar: Number((cat.sell_sar - cat.cost_sar).toFixed(2)),
-        shipping_sar: 0,
-        unit_cost_sar: cat.cost_sar,
-        unit_sell_sar: cat.sell_sar,
-        unit_sell_yer: cat.sell_yer || Math.round(cat.sell_sar * rate),
-        total_sell_sar: Number((cat.sell_sar * detQty).toFixed(2)),
-        total_sell_yer: Math.round((cat.sell_yer || Math.round(cat.sell_sar * rate)) * detQty),
-        status: 'quoted',
-        sorted_at: null,
-        notes: '',
-        created_at: nowStr(),
-      };
-      st.items.push(qItem);
-      analysisObj = {
-        intent: 'price_inquiry',
-        source_type: 'supplier',
-        matched_catalog_id: cat.id,
-        product_title: geminiResult?.product_title || cat.title,
-        quoted_item_id: qItem.id,
-      };
-      reply = `أهلاً بكِ يا غالية 🌸\n🛍️ ${cat.title} (${cat.supplier_name})\n💰 السعر: *${qItem.unit_sell_sar} ر.س (${qItem.unit_sell_yer.toLocaleString('en-US')} ر.ي)*\nردي بـ «اعتمدي» لإضافته لسلتك فوراً ✨`;
+    } else if (!selectedFromOptions && catalogAmbiguous && catCandidates.length >= 2 && !sheinLinkMatch && !skuMatch) {
+      const optionsPayload = catCandidates.map((x) => ({
+        id: x.id,
+        title: x.title,
+        sell_sar: x.sell_sar,
+        sell_yer: x.sell_yer,
+        supplier_name: x.supplier_name,
+      }));
+      analysisObj = { intent: 'price_inquiry', ambiguous_catalog: true, pending_options: optionsPayload };
+      reply = buildNumberedOptionsReplyAr(catCandidates, st.settings, formatDualPrice);
+    } else if (cat) {
+      const sellSar = Number(cat.sell_sar || 0);
+      const sellYer = Number(cat.sell_yer || Math.round(sellSar * rate));
+      if (!isValidConfirmedPrice(sellSar, sellYer)) {
+        analysisObj = { intent: 'price_inquiry', needs_red_price: true, matched_catalog_id: cat.id };
+        reply = `أهلاً بكِ يا غالية في *${st.settings.store_name}* 🌸\nالمنتج *${cat.title}* متوفر، وسنتأكد من سعره المحدّث اليوم ونرد عليكِ فوراً ✨`;
+      } else {
+        const qItem: OrderItem = {
+          id: ++st.nextId,
+          customer_id: c.id,
+          batch_id: null,
+          source_type: 'supplier',
+          supplier_name: cat.supplier_name,
+          title: cat.title,
+          sku: cat.sku,
+          product_url: '',
+          image_url: cat.image_url || incoming.mediaUrl || '',
+          size: detSize,
+          color: detColor,
+          quantity: detQty,
+          original_price_sar: sellSar,
+          red_price_sar: cat.cost_sar,
+          commission_sar: Number((sellSar - cat.cost_sar).toFixed(2)),
+          shipping_sar: 0,
+          unit_cost_sar: cat.cost_sar,
+          unit_sell_sar: sellSar,
+          unit_sell_yer: sellYer,
+          total_sell_sar: Number((sellSar * detQty).toFixed(2)),
+          total_sell_yer: Math.round(sellYer * detQty),
+          exchange_rate_used: rate,
+          status: 'quoted',
+          sorted_at: null,
+          notes: '',
+          created_at: nowStr(),
+        };
+        st.items.push(qItem);
+        analysisObj = {
+          intent: 'price_inquiry',
+          source_type: 'supplier',
+          matched_catalog_id: cat.id,
+          product_title: geminiResult?.product_title || cat.title,
+          quoted_item_id: qItem.id,
+        };
+        reply = buildQuoteReplyAr({
+          title: cat.title,
+          sku: cat.sku,
+          size: detSize,
+          color: detColor,
+          pricing: qItem,
+          sourceType: 'supplier',
+          supplierName: cat.supplier_name,
+          settings: st.settings,
+        });
+      }
     } else if (sheinLinkMatch || skuMatch || incoming.mediaUrl || geminiResult?.source_type === 'shein') {
       const detSku = geminiResult?.sku || (skuMatch ? skuMatch[1] : '');
       const detUrl = sheinLinkMatch ? sheinLinkMatch[0] : '';
@@ -785,7 +884,15 @@ export async function ingestIncomingPhoneMessage(incoming: IncomingNativeMessage
           quoted_item_id: qItem.id,
           pricing: p,
         };
-        reply = `أهلاً بكِ يا غالية 🌸\n🛍️ ${detTitle}${detSku ? ` (${detSku})` : ''}\n❤️ السعر الأحمر: ${p.red_price_sar} ر.س\n💰 السعر النهائي شامل العمولة والشحن: *${p.unit_sell_sar} ر.س (${p.unit_sell_yer.toLocaleString('en-US')} ر.ي)*\n\nإذا تحبي أضيفه لسلتك ردي بـ *«اعتمدي»* مع المقاس واللون ✨`;
+        reply = buildQuoteReplyAr({
+          title: detTitle,
+          sku: detSku,
+          size: detSize,
+          color: detColor,
+          pricing: p,
+          sourceType: 'shein',
+          settings: st.settings,
+        });
       } else {
         const qItem: OrderItem = {
           id: ++st.nextId,
@@ -809,6 +916,7 @@ export async function ingestIncomingPhoneMessage(incoming: IncomingNativeMessage
           unit_sell_yer: 0,
           total_sell_sar: 0,
           total_sell_yer: 0,
+          exchange_rate_used: rate,
           status: 'quoted',
           sorted_at: null,
           notes: 'بانتظار إدخال السعر الأحمر',
@@ -826,7 +934,7 @@ export async function ingestIncomingPhoneMessage(incoming: IncomingNativeMessage
           search_keywords_en: geminiResult?.search_keywords_en || '',
           search_keywords_ar: geminiResult?.search_keywords_ar || '',
           visual_description_ar: geminiResult?.visual_description_ar || '',
-          catalogCandidates: catCandidates.map((x) => ({
+          catalogCandidates: catCandidates.map((x: any) => ({
             id: x.id,
             title: x.title,
             sell_sar: x.sell_sar,
@@ -837,7 +945,7 @@ export async function ingestIncomingPhoneMessage(incoming: IncomingNativeMessage
         };
         reply =
           geminiResult?.reply_ar ||
-          `وصلني طلبك يا غالية 🌸 جاري التحقق من السعر النهائي للمنتج (${detTitle}) وسأرد عليكِ بالسعر بالريال السعودي واليمني خلال لحظات ✨`;
+          `وصلني طلبك يا غالية 🌸 جاري التحقق من السعر النهائي للمنتج (${detTitle}) وسأرد عليكِ بالسعر خلال لحظات ✨`;
       }
     } else if (geminiResult?.reply_ar) {
       reply = geminiResult.reply_ar;
@@ -957,18 +1065,8 @@ export async function handleDemoRequest(url: string, options: RequestInit = {}):
 
     return readPhoneStore((st) => {
       const rate = Number(st.settings.sar_to_yer_rate || 530);
+      const financials = computeDashboardFinancials(st.items, st.payments, st.batches, st.settings);
       const active = st.items.filter((i) => i.status !== 'quoted' && i.status !== 'cancelled');
-      const revSar = active.reduce((s, i) => s + Number(i.total_sell_sar || 0), 0);
-      const revYer = active.reduce((s, i) => s + Number(i.total_sell_yer || 0), 0);
-      const costSar = active.reduce((s, i) => s + Number(i.unit_cost_sar || 0) * Number(i.quantity || 1), 0);
-      const shipSar = active.reduce((s, i) => s + Number(i.shipping_sar || 0) * Number(i.quantity || 1), 0);
-      const includeShip = st.settings.include_shipping_in_profit === '1';
-      const profitSar = active.reduce(
-        (s, i) => s + (Number(i.commission_sar || 0) + (includeShip ? Number(i.shipping_sar || 0) : 0)) * Number(i.quantity || 1),
-        0
-      );
-      const paidSar = st.payments.reduce((s, p) => s + Number(p.amount_sar || 0), 0);
-      const paidYer = st.payments.reduce((s, p) => s + Number(p.amount_yer || 0), 0);
       const drafts = st.messages
         .filter((m) => m.status === 'draft')
         .sort((a, b) => b.id - a.id)
@@ -983,30 +1081,36 @@ export async function handleDemoRequest(url: string, options: RequestInit = {}):
           store_name: st.settings.store_name,
           sar_to_yer_rate: rate,
           bot_mode: st.settings.bot_mode,
+          default_display_currency: st.settings.default_display_currency || 'BOTH',
+          include_shipping_in_profit: st.settings.include_shipping_in_profit || '0',
           has_gemini_key: Boolean(st.settings.gemini_api_key),
         },
         stats: {
           customersCount: st.customers.filter((c) => (c.contact_type || 'customer') === 'customer').length,
           suppliersCount: st.customers.filter((c) => c.contact_type === 'supplier').length,
-          totalPieces: active.reduce((s, i) => s + Number(i.quantity || 1), 0),
+          needsHumanCount: st.customers.filter((c) => Boolean(c.needs_human)).length,
+          totalPieces: financials.totalPieces,
           pendingDrafts: drafts.length,
           quotedItems: st.items.filter((i) => i.status === 'quoted').length,
-          awaitingSort: active.filter((i) => i.status === 'arrived').reduce((s, i) => s + Number(i.quantity || 1), 0),
+          awaitingSort: financials.pendingSortCount,
           sortedItems: active
             .filter((i) => i.status === 'sorted' || i.status === 'delivered')
             .reduce((s, i) => s + Number(i.quantity || 1), 0),
           catalogCount: st.catalog.length,
           batchesCount: st.batches.length,
-          totalRevenueSar: Number(revSar.toFixed(2)),
-          totalRevenueYer: Math.round(revYer),
-          totalCostSar: Number(costSar.toFixed(2)),
-          totalShippingSar: Number(shipSar.toFixed(2)),
-          totalProfitSar: Number(profitSar.toFixed(2)),
-          totalProfitYer: Math.round(profitSar * rate),
-          totalPaidSar: Number(paidSar.toFixed(2)),
-          totalPaidYer: Math.round(paidYer),
-          totalRemainingSar: Math.max(0, Number((revSar - paidSar).toFixed(2))),
-          totalRemainingYer: Math.max(0, Math.round(revYer - paidYer)),
+          totalRevenueSar: financials.totalRevenueSar,
+          totalRevenueYer: financials.totalRevenueYer,
+          totalCostSar: financials.totalCostSar,
+          totalShippingSar: financials.totalShippingCollectedSar,
+          totalShippingCollectedSar: financials.totalShippingCollectedSar,
+          totalShippingCollectedYer: financials.totalShippingCollectedYer,
+          includeShippingInProfit: financials.includeShippingInProfit,
+          totalProfitSar: financials.totalProfitSar,
+          totalProfitYer: financials.totalProfitYer,
+          totalPaidSar: financials.totalPaidSar,
+          totalPaidYer: financials.totalPaidYer,
+          totalRemainingSar: financials.totalRemainingSar,
+          totalRemainingYer: financials.totalRemainingYer,
         },
         recentDrafts: drafts.slice(0, 10),
       };
@@ -1038,10 +1142,24 @@ export async function handleDemoRequest(url: string, options: RequestInit = {}):
 
   if (pathname === '/api/settings') {
     if (method === 'PUT') {
-      return mutatePhoneStore((st) => {
+      const saved = await mutatePhoneStore((st) => {
         st.settings = { ...st.settings, ...body };
-        return { ...st.settings };
+        return {
+          settings: { ...st.settings },
+          mutedJids: st.customers.filter((c) => !c.ai_enabled || (c.contact_type && c.contact_type !== 'customer')).map((c) => c.jid || c.phone).filter(Boolean),
+          supplierPhones: getLocalKnownSupplierPhones(st),
+        };
       });
+      if (onAndroid) {
+        syncNativeAutoReplyConfig({
+          botMode: saved.settings.bot_mode,
+          storeName: saved.settings.store_name,
+          greeting: saved.settings.bot_greeting,
+          mutedJids: saved.mutedJids,
+          supplierPhones: saved.supplierPhones,
+        }).catch(() => {});
+      }
+      return saved.settings;
     }
     return readPhoneStore((st) => ({ ...st.settings }));
   }
@@ -2062,6 +2180,7 @@ export async function handleDemoRequest(url: string, options: RequestInit = {}):
         const c = st.customers.find((x) => x.id === cid);
         if (!c) throw new Error('جهة الاتصال غير موجودة');
         if (body.ai_enabled !== undefined) c.ai_enabled = body.ai_enabled ? 1 : 0;
+        if (body.needs_human !== undefined) c.needs_human = body.needs_human ? 1 : 0;
         if (body.name) c.name = String(body.name).trim();
         if (body.phone !== undefined) {
           const nextP = normalizePhoneStrict(body.phone);
@@ -2088,21 +2207,31 @@ export async function handleDemoRequest(url: string, options: RequestInit = {}):
   if (custPay && method === 'POST') {
     const cid = Number(custPay[1]);
     return mutatePhoneStore((st) => {
-      const rate = Number(st.settings.sar_to_yer_rate || 530);
+      const rate = Number(body.exchange_rate_used || st.settings.sar_to_yer_rate || 530);
       const amt = Number(body.amount || 0);
       if (amt <= 0) throw new Error('يرجى إدخال مبلغ صحيح أكبر من صفر');
       const curr = body.currency === 'YER' ? 'YER' : 'SAR';
+      const norm = normalizePaymentAmounts({ amount: amt, currency: curr, rate });
+      const pid = ++st.nextId;
       st.payments.push({
-        id: ++st.nextId,
+        id: pid,
         customer_id: cid,
-        amount_sar: curr === 'SAR' ? Number(amt.toFixed(2)) : Number((amt / rate).toFixed(2)),
-        amount_yer: curr === 'YER' ? Math.round(amt) : Math.round(amt * rate),
-        currency: curr,
-        original_amount: amt,
-        exchange_rate_used: rate,
+        amount_sar: norm.amount_sar,
+        amount_yer: norm.amount_yer,
+        currency: norm.currency,
+        original_amount: norm.original_amount,
+        exchange_rate_used: norm.exchange_rate_used,
         method: body.method || 'كريمي',
         note: body.note || '',
         created_at: nowStr(),
+      });
+      pushPhoneAuditLog(st, {
+        entityType: 'payment',
+        entityId: pid,
+        action: 'created',
+        fromValue: '',
+        toValue: `${norm.original_amount} ${norm.currency} @ ${norm.exchange_rate_used}`,
+        note: body.method || 'كريمي',
       });
       return customerSummary(st, cid);
     });
@@ -2113,7 +2242,18 @@ export async function handleDemoRequest(url: string, options: RequestInit = {}):
     const pid = Number(payIdMatch[1]);
     if (method === 'DELETE') {
       await mutatePhoneStore((st) => {
+        const old = st.payments.find((p) => p.id === pid);
         st.payments = st.payments.filter((p) => p.id !== pid);
+        if (old) {
+          pushPhoneAuditLog(st, {
+            entityType: 'payment',
+            entityId: pid,
+            action: 'deleted',
+            fromValue: `${old.original_amount || old.amount_sar} ${old.currency}`,
+            toValue: '',
+            note: 'حذف دفعة مالية',
+          });
+        }
       });
       return { ok: true };
     }
@@ -2121,22 +2261,32 @@ export async function handleDemoRequest(url: string, options: RequestInit = {}):
       return mutatePhoneStore((st) => {
         const p = st.payments.find((x) => x.id === pid);
         if (!p) throw new Error('الدفعة المالية غير موجودة');
-        const rate = Number(st.settings.sar_to_yer_rate || 530);
+        const rate = Number(body.exchange_rate_used || p.exchange_rate_used || st.settings.sar_to_yer_rate || 530);
         const curr = body.currency ? (body.currency === 'YER' ? 'YER' : 'SAR') : p.currency;
         const amt =
           body.amount !== undefined
             ? Number(body.amount)
             : curr === 'YER'
-            ? Number(p.amount_yer)
-            : Number(p.amount_sar);
+            ? Number(p.original_amount || p.amount_yer)
+            : Number(p.original_amount || p.amount_sar);
         if (!Number.isFinite(amt) || amt <= 0) throw new Error('يرجى إدخال مبلغ صحيح أكبر من صفر');
-        p.currency = curr;
-        p.original_amount = amt;
-        p.exchange_rate_used = rate;
-        p.amount_sar = curr === 'SAR' ? Number(amt.toFixed(2)) : Number((amt / rate).toFixed(2));
-        p.amount_yer = curr === 'YER' ? Math.round(amt) : Math.round(amt * rate);
+        const prevDesc = `${p.original_amount || p.amount_sar} ${p.currency}`;
+        const norm = normalizePaymentAmounts({ amount: amt, currency: curr, rate });
+        p.currency = norm.currency;
+        p.original_amount = norm.original_amount;
+        p.exchange_rate_used = norm.exchange_rate_used;
+        p.amount_sar = norm.amount_sar;
+        p.amount_yer = norm.amount_yer;
         if (body.method !== undefined) p.method = String(body.method);
         if (body.note !== undefined) p.note = String(body.note);
+        pushPhoneAuditLog(st, {
+          entityType: 'payment',
+          entityId: pid,
+          action: 'updated',
+          fromValue: prevDesc,
+          toValue: `${norm.original_amount} ${norm.currency} @ ${norm.exchange_rate_used}`,
+          note: p.method,
+        });
         return customerSummary(st, p.customer_id);
       });
     }
@@ -2148,9 +2298,12 @@ export async function handleDemoRequest(url: string, options: RequestInit = {}):
     const prep = await readPhoneStore((st) => {
       const sum = customerSummary(st, cid);
       if (!sum) throw new Error('الزبونة غير موجودة');
-      const txt = `🧾 فاتورة ${st.settings.store_name} — ${sum.name} (كيس #${sum.bag_number})\nالإجمالي: ${sum.totals!.total_sar} ر.س (${sum.totals!.total_yer.toLocaleString('en-US')} ر.ي)\nالمدفوع: ${sum.totals!.paid_sar} ر.س (${sum.totals!.paid_yer.toLocaleString('en-US')} ر.ي)\nالمتبقي: ${sum.totals!.remaining_sar} ر.س (${sum.totals!.remaining_yer.toLocaleString('en-US')} ر.ي)`;
+      const txt = buildInvoiceTextAr(sum, st.settings);
       return { sum, txt };
     });
+    const imgUrl = body.imageBase64
+      ? await saveMediaFileOnDevice(String(body.imageBase64), `invoice_${cid}.png`, 'image/png')
+      : '';
     const delivery = onAndroid
       ? await sendPhoneWhatsApp({
           phone: prep.sum.phone,
@@ -2158,10 +2311,28 @@ export async function handleDemoRequest(url: string, options: RequestInit = {}):
           contactName: prep.sum.name,
           text: prep.txt,
           imageBase64: body.imageBase64 || '',
-          imageMime: body.imageMime || '',
+          imageMime: body.imageMime || 'image/png',
         })
       : { delivered: false, channel: 'offline' };
-    return { ok: true, invoiceText: prep.txt, delivery };
+
+    await mutatePhoneStore((st) => {
+      st.messages.push({
+        id: ++st.nextId,
+        customer_id: cid,
+        direction: 'out',
+        body: prep.txt,
+        media_url: imgUrl,
+        media_type: imgUrl ? 'image' : 'text',
+        wa_msg_id: (delivery as any)?.waMsgId || '',
+        wa_timestamp: Date.now(),
+        ai_analysis_json: '',
+        status: delivery.delivered ? 'sent' : 'manual_pending',
+        is_ai: 0,
+        created_at: nowStr(),
+      });
+    });
+
+    return { ok: true, invoiceText: prep.txt, mediaUrl: imgUrl, sentAsImage: Boolean(body.imageBase64), delivery };
   }
 
   if (pathname === '/api/order-items') {
@@ -2185,7 +2356,7 @@ export async function handleDemoRequest(url: string, options: RequestInit = {}):
               total_sell_yer: Math.round(Number(body.unit_sell_sar || 0) * qty * rate),
             };
 
-        // P3-A1 (safe early fix): quoted items NEVER enter a purchase batch before confirmation!
+        // P3-A1: quoted items NEVER enter a purchase batch before confirmation!
         let batchId: number | null = null;
         if (status !== 'quoted') {
           let batch = st.batches.find(
@@ -2240,12 +2411,21 @@ export async function handleDemoRequest(url: string, options: RequestInit = {}):
           created_at: nowStr(),
         };
         st.items.push(item);
+        pushPhoneAuditLog(st, {
+          entityType: 'order_item',
+          entityId: item.id,
+          action: 'created',
+          fromValue: '',
+          toValue: status,
+          note: `${item.title} ×${qty}`,
+        });
         return { ok: true, item };
       });
     }
     return readPhoneStore((st) => {
       const statusFilter = params.get('status');
-      return st.items
+      return [...st.items]
+        .sort((a, b) => b.id - a.id)
         .filter((i) => (!statusFilter ? true : i.status === statusFilter))
         .map((i) => {
           const c = st.customers.find((x) => x.id === i.customer_id);
@@ -2259,7 +2439,18 @@ export async function handleDemoRequest(url: string, options: RequestInit = {}):
     const id = Number(itemMatch[1]);
     if (method === 'DELETE') {
       await mutatePhoneStore((st) => {
+        const old = st.items.find((x) => x.id === id);
         st.items = st.items.filter((x) => x.id !== id);
+        if (old) {
+          pushPhoneAuditLog(st, {
+            entityType: 'order_item',
+            entityId: id,
+            action: 'deleted',
+            fromValue: old.status,
+            toValue: '',
+            note: old.title,
+          });
+        }
       });
       return { ok: true };
     }
@@ -2269,6 +2460,8 @@ export async function handleDemoRequest(url: string, options: RequestInit = {}):
         const it = st.items.find((x) => x.id === id);
         if (!it) throw new Error('القطعة غير موجودة');
         const prevStatus = it.status;
+        const prevSell = it.unit_sell_sar;
+        const prevQty = it.quantity;
         if (body.title !== undefined) it.title = String(body.title);
         if (body.sku !== undefined) it.sku = String(body.sku);
         if (body.size !== undefined) it.size = String(body.size);
@@ -2294,19 +2487,31 @@ export async function handleDemoRequest(url: string, options: RequestInit = {}):
             it.commission_sar = Number((cSellSar - cCostSar).toFixed(2));
             it.total_sell_sar = Number((cSellSar * it.quantity).toFixed(2));
             it.total_sell_yer = Math.round(cSellYer * it.quantity);
+            it.exchange_rate_used = rate;
           }
-        } else if (body.red_price_sar !== undefined) {
+        } else if (body.red_price_sar !== undefined && it.source_type === 'shein') {
           const p = calcPricing(st, Number(body.red_price_sar), 'SAR', it.quantity);
           Object.assign(it, p);
         } else if (body.unit_sell_sar !== undefined) {
+          if (body.unit_cost_sar !== undefined) {
+            it.unit_cost_sar = Number(body.unit_cost_sar);
+            it.red_price_sar = it.unit_cost_sar;
+          }
+          const lockedRate = it.status !== 'quoted' && it.exchange_rate_used ? Number(it.exchange_rate_used) : rate;
           it.unit_sell_sar = Number(body.unit_sell_sar);
-          it.unit_sell_yer = Math.round(it.unit_sell_sar * rate);
+          it.unit_sell_yer = Math.round(it.unit_sell_sar * lockedRate);
           it.commission_sar = Number((it.unit_sell_sar - it.unit_cost_sar - it.shipping_sar).toFixed(2));
+          it.total_sell_sar = Number((it.unit_sell_sar * it.quantity).toFixed(2));
+          it.total_sell_yer = Math.round(it.unit_sell_yer * it.quantity);
+          it.exchange_rate_used = lockedRate;
+        } else if (body.quantity !== undefined) {
           it.total_sell_sar = Number((it.unit_sell_sar * it.quantity).toFixed(2));
           it.total_sell_yer = Math.round(it.unit_sell_yer * it.quantity);
         }
         if (body.status) it.status = body.status;
-        if (prevStatus === 'quoted' && it.status === 'confirmed' && !it.batch_id) {
+        if (it.status === 'quoted') {
+          it.batch_id = null;
+        } else if (prevStatus === 'quoted' && it.status !== 'cancelled' && !it.batch_id) {
           let batch = st.batches.find((b) => b.source_type === it.source_type && b.status === 'collecting');
           if (!batch) {
             const bNum = st.batches.length + 1;
@@ -2334,6 +2539,26 @@ export async function handleDemoRequest(url: string, options: RequestInit = {}):
             st.batches.unshift(batch);
           }
           it.batch_id = batch.id;
+        }
+        if (it.status === 'sorted' && !it.sorted_at) it.sorted_at = nowStr();
+        if (it.status !== prevStatus) {
+          pushPhoneAuditLog(st, {
+            entityType: 'order_item',
+            entityId: it.id,
+            action: 'status_change',
+            fromValue: prevStatus,
+            toValue: it.status,
+            note: it.title,
+          });
+        } else if (it.unit_sell_sar !== prevSell || it.quantity !== prevQty) {
+          pushPhoneAuditLog(st, {
+            entityType: 'order_item',
+            entityId: it.id,
+            action: 'price_or_qty_change',
+            fromValue: `${prevSell}×${prevQty}`,
+            toValue: `${it.unit_sell_sar}×${it.quantity}`,
+            note: it.title,
+          });
         }
         return { ...it };
       });
@@ -2428,12 +2653,18 @@ export async function handleDemoRequest(url: string, options: RequestInit = {}):
           },
         };
         st.batches.unshift(b);
+        pushPhoneAuditLog(st, {
+          entityType: 'batch',
+          entityId: b.id,
+          action: 'created',
+          fromValue: '',
+          toValue: b.status,
+          note: b.name,
+        });
         return b;
       });
     }
     return readPhoneStore((st) => {
-      const rate = Number(st.settings.sar_to_yer_rate || 530);
-      const includeShip = st.settings.include_shipping_in_profit === '1';
       return st.batches.map((b) => {
         const items = st.items
           .filter((i) => i.batch_id === b.id && i.status !== 'quoted' && i.status !== 'cancelled')
@@ -2441,31 +2672,10 @@ export async function handleDemoRequest(url: string, options: RequestInit = {}):
             const c = st.customers.find((x) => x.id === i.customer_id);
             return { ...i, customer_name: c?.name, customer_phone: c?.phone, bag_number: c?.bag_number };
           });
-        const totalSellSar = items.reduce((s, i) => s + Number(i.total_sell_sar || 0), 0);
-        const totalSellYer = items.reduce((s, i) => s + Number(i.total_sell_yer || 0), 0);
-        const totalCostSar = items.reduce((s, i) => s + Number(i.unit_cost_sar || 0) * Number(i.quantity || 1), 0);
-        const totalShippingSar = items.reduce((s, i) => s + Number(i.shipping_sar || 0) * Number(i.quantity || 1), 0);
-        const baseCommProfit = items.reduce(
-          (s, i) => s + (Number(i.commission_sar || 0) + (includeShip ? Number(i.shipping_sar || 0) : 0)) * Number(i.quantity || 1),
-          0
-        );
-        const netProfitSar =
-          baseCommProfit + Number(b.coupon_discount_sar || 0) - Number(b.extra_shipping_sar || 0);
         return {
           ...b,
           items,
-          metrics: {
-            pieces: items.reduce((s, i) => s + Number(i.quantity || 1), 0),
-            sortedPieces: items
-              .filter((i) => i.status === 'sorted' || i.status === 'delivered')
-              .reduce((s, i) => s + Number(i.quantity || 1), 0),
-            totalSellSar: Number(totalSellSar.toFixed(2)),
-            totalSellYer: Math.round(totalSellYer),
-            totalCostSar: Number(totalCostSar.toFixed(2)),
-            totalShippingSar: Number(totalShippingSar.toFixed(2)),
-            netProfitSar: Number(netProfitSar.toFixed(2)),
-            netProfitYer: Math.round(netProfitSar * rate),
-          },
+          metrics: computeBatchMetrics(b, items, st.settings),
         };
       });
     });
@@ -2476,10 +2686,21 @@ export async function handleDemoRequest(url: string, options: RequestInit = {}):
     const bid = Number(batchPatch[1]);
     if (method === 'DELETE') {
       await mutatePhoneStore((st) => {
+        const old = st.batches.find((b) => b.id === bid);
         st.items.forEach((i) => {
           if (i.batch_id === bid) i.batch_id = null;
         });
         st.batches = st.batches.filter((b) => b.id !== bid);
+        if (old) {
+          pushPhoneAuditLog(st, {
+            entityType: 'batch',
+            entityId: bid,
+            action: 'deleted',
+            fromValue: old.status,
+            toValue: '',
+            note: old.name,
+          });
+        }
       });
       return { ok: true };
     }
@@ -2487,11 +2708,22 @@ export async function handleDemoRequest(url: string, options: RequestInit = {}):
       return mutatePhoneStore((st) => {
         const b = st.batches.find((x) => x.id === bid);
         if (!b) throw new Error('الدفعة غير موجودة');
+        const prevStatus = b.status;
         if (body.name !== undefined && String(body.name).trim()) b.name = String(body.name).trim();
         if (body.status) b.status = body.status;
         if (body.coupon_discount_sar !== undefined) b.coupon_discount_sar = Number(body.coupon_discount_sar);
         if (body.extra_shipping_sar !== undefined) b.extra_shipping_sar = Number(body.extra_shipping_sar);
         if (body.notes !== undefined) b.notes = String(body.notes);
+        if (b.status !== prevStatus) {
+          pushPhoneAuditLog(st, {
+            entityType: 'batch',
+            entityId: b.id,
+            action: 'status_change',
+            fromValue: prevStatus,
+            toValue: b.status,
+            note: b.name,
+          });
+        }
         if (body.propagateStatus && body.status) {
           if (body.status === 'completed') {
             st.items
@@ -2510,6 +2742,29 @@ export async function handleDemoRequest(url: string, options: RequestInit = {}):
         return { ...b };
       });
     }
+  }
+
+  if (pathname === '/api/audit-logs') {
+    return readPhoneStore((st) => {
+      const entityType = params.get('entity_type') || '';
+      const entityId = Number(params.get('entity_id') || 0);
+      const limit = Math.max(1, Math.min(500, Number(params.get('limit') || 100)));
+      return (st.auditLogs || [])
+        .filter((a) => (!entityType || a.entity_type === entityType) && (!entityId || a.entity_id === entityId))
+        .slice(0, limit);
+    });
+  }
+
+  if (pathname === '/api/reports') {
+    return readPhoneStore((st) =>
+      buildFinancialReports({
+        customers: st.customers,
+        batches: st.batches,
+        items: st.items,
+        payments: st.payments,
+        settings: st.settings,
+      })
+    );
   }
 
   if (pathname === '/api/sorter/lookup') {

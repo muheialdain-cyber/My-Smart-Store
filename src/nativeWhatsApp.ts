@@ -28,6 +28,8 @@ export interface IncomingNativeMessage {
   mediaName?: string;
   mediaMime?: string;
   isHistory?: boolean;
+  bgReplied?: boolean;
+  needsHuman?: boolean;
   source: 'whatsmeow';
   timestamp: number;
 }
@@ -510,3 +512,26 @@ export async function restoreNativeMediaFile(filename: string, base64: string): 
     return null;
   }
 }
+
+export async function syncNativeAutoReplyConfig(cfg: {
+  botMode: 'auto' | 'approve' | 'manual';
+  storeName: string;
+  greeting: string;
+  mutedJids: string[];
+  supplierPhones: string[];
+}): Promise<boolean> {
+  if (!isNativeAndroid()) return false;
+  try {
+    const eng = await ensureNativeEngine();
+    if (!eng.ready) return false;
+    const res = await fetch(`${eng.url}/wa/auto-reply-config`, {
+      method: 'POST',
+      headers: engineHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(cfg),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+

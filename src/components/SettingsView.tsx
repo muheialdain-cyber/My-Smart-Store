@@ -1018,6 +1018,13 @@ export default function SettingsView({ onGlobalRefresh, onOpenMigrationWizard }:
               className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"
             />
           </div>
+
+          <div className="p-3.5 rounded-xl bg-indigo-50/70 border border-indigo-200 text-xs text-indigo-950 leading-relaxed space-y-1">
+            <div className="font-extrabold">متى يعمل الرد التلقائي عند قفل شاشة الهاتف؟</div>
+            <p>
+              في وضع <strong>«رد تلقائي فوري»</strong>: تتولى خدمة الخلفية في أندرويد استقبال الرسائل وحفظها فوراً، كما ترد تلقائياً على رسائل الترحيب وطلبات التحويل للموظفة والرفض حتى عند قفل الشاشة. أما عمليات إضافة القطع للدفعات وتحديث حسابات السلة والفواتير فتُؤرشف وتُنفّذ بأمان فور فتح التطبيق لضمان عدم تضارب الأرصدة.
+            </p>
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-3">
