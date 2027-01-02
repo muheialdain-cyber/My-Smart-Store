@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+  <head>
+    <meta charset="utf-8" />
+    <title>إعدادات متجري الذكي</title>
+    <style>
+      body {
+        font-family: Tahoma, Arial, sans-serif;
+        width: 300px;
+        padding: 14px;
+        margin: 0;
+        background: #fff8f8;
+        color: #1e293b;
+      }
+      h2 {
+        margin: 0 0 8px;
+        font-size: 15px;
+        color: #be123c;
+      }
+      label {
+        display: block;
+        font-size: 12px;
+        font-weight: bold;
+        margin: 10px 0 4px;
+      }
+      input {
+        width: 100%;
+        box-sizing: border-box;
+        padding: 8px;
+        border: 1px solid #cbd5e1;
+        border-radius: 8px;
+        font-size: 12px;
+        direction: ltr;
+        text-align: left;
+      }
+      button {
+        margin-top: 12px;
+        width: 100%;
+        background: #e11d48;
+        color: #fff;
+        border: 0;
+        border-radius: 10px;
+        padding: 9px;
+        font-weight: bold;
+        cursor: pointer;
+        font-size: 13px;
+      }
+      #status {
+        margin-top: 8px;
+        font-size: 12px;
+        color: #047857;
+        font-weight: bold;
+      }
+    </style>
+  </head>
+  <body>
+    <h2>🌸 ربط إضافة متجري الذكي 2.0</h2>
+    <p style="font-size: 11px; color: #475569; margin: 0;">
+      انسخي «رمز الاقتران» من صفحة الإعدادات داخل برنامج متجري الذكي وألصقيه هنا.
+    </p>
+    <label for="serverUrl">رابط البرنامج على الكمبيوتر</label>
+    <input id="serverUrl" type="url" placeholder="http://127.0.0.1:3456" />
+    <label for="pairingToken">رمز الاقتران (الأمان)</label>
+    <input id="pairingToken" type="password" placeholder="ألصقي رمز الاقتران هنا..." />
+    <button id="saveBtn">حفظ الإعدادات</button>
+    <div id="status"></div>
+    <script src="popup.js"></script>
+  </body>
+</html>
