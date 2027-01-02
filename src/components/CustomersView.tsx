@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import {
   UserPlus,
   Plus,
@@ -10,28 +11,39 @@ import {
   X,
   ShoppingBag,
   Image as ImageIcon,
-  CheckCircle2,
   Download,
+  Pencil,
+  Share2,
 } from 'lucide-react';
-import { Customer, CatalogItem } from '../types';
+import { Customer, CatalogItem, OrderItem, Payment } from '../types';
 import { apiFetch, fmtSar, fmtYer, STATUS_META, openWhatsAppDirect } from '../api';
+import { invalidateStoreQueries } from '../queryClient';
+import { shareOrDownloadFile } from '../storage/phoneSqlite';
+import { isNativeAndroid } from '../nativeWhatsApp';
+import { formatLocalDateOnly } from '../utils/dateTime';
+import PageRefreshBar from './PageRefreshBar';
+import { useToast } from './ToastProvider';
 
 interface Props {
   onGlobalRefresh: () => void;
 }
 
 export default function CustomersView({ onGlobalRefresh }: Props) {
-  const [customers, setCustomers] = useState<Customer[]>([]);
-  const [catalog, setCatalog] = useState<CatalogItem[]>([]);
+  const { notify } = useToast();
+  const onAndroid = isNativeAndroid();
+
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [search, setSearch] = useState('');
+  const [busyAction, setBusyAction] = useState(false);
 
-  // Modals
+  // Add/Edit Customer modal
   const [showAddCust, setShowAddCust] = useState(false);
-  const [newCust, setNewCust] = useState({ name: '', phone: '', city: '', notes: '' });
-  const [custError, setCustError] = useState('');
+  const [editingCustomer, setEditingCustomer] = useState<Customer | null>(null);
+  const [custForm, setCustForm] = useState({ name: '', phone: '', city: '', notes: '' });
 
+  // Add/Edit Order Item modal
   const [showAddItem, setShowAddItem] = useState(false);
+  const [editingItem, setEditingItem] = useState<OrderItem | null>(null);
   const [itemForm, setItemForm] = useState({
     source_type: 'shein',
     supplier_name: 'SHEIN',
@@ -47,86 +59,165 @@ export default function CustomersView({ onGlobalRefresh }: Props) {
   });
   const [itemFile, setItemFile] = useState<File | null>(null);
 
+  // Add/Edit Payment modal
   const [showPayModal, setShowPayModal] = useState(false);
+  const [editingPayment, setEditingPayment] = useState<Payment | null>(null);
   const [payForm, setPayForm] = useState({ amount: '', currency: 'YER', method: 'كريمي', note: '' });
 
+  // Invoice modal
   const [showInvoice, setShowInvoice] = useState(false);
   const [sendingInvoice, setSendingInvoice] = useState(false);
-  const [invoiceFeedback, setInvoiceFeedback] = useState('');
 
-  async function loadAll() {
-    const [list, cat] = await Promise.all([
-      apiFetch<Customer[]>('/api/customers'),
-      apiFetch<CatalogItem[]>('/api/catalog'),
-    ]);
-    setCustomers(list);
-    setCatalog(cat);
-    if (!selectedId && list.length > 0) setSelectedId(list[0].id);
-  }
+  const customersQuery = useQuery({
+    queryKey: ['customers'],
+    queryFn: () => apiFetch<Customer[]>('/api/customers'),
+    refetchInterval: 10000,
+  });
+
+  const catalogQuery = useQuery({
+    queryKey: ['catalog'],
+    queryFn: () => apiFetch<CatalogItem[]>('/api/catalog'),
+    staleTime: 15000,
+  });
+
+  const customers = customersQuery.data || [];
+  const catalog = catalogQuery.data || [];
 
   useEffect(() => {
-    loadAll();
-  }, []);
+    if (customers.length > 0 && (!selectedId || !customers.some((c) => c.id === selectedId))) {
+      setSelectedId(customers[0].id);
+    }
+  }, [customers, selectedId]);
 
   const filtered = customers.filter(
     (c) =>
       c.name.toLowerCase().includes(search.toLowerCase()) ||
-      c.phone.includes(search) ||
-      String(c.bag_number).includes(search)
+      (c.phone || '').includes(search) ||
+      String(c.bag_number || '').includes(search)
   );
   const active = customers.find((c) => c.id === selectedId) || null;
 
-  async function handleCreateCustomer(e: React.FormEvent) {
+  function openNewCustomerModal() {
+    setEditingCustomer(null);
+    setCustForm({ name: '', phone: '', city: '', notes: '' });
+    setShowAddCust(true);
+  }
+
+  function openEditCustomerModal(c: Customer) {
+    setEditingCustomer(c);
+    setCustForm({
+      name: c.name || '',
+      phone: c.phone || '',
+      city: c.city || '',
+      notes: c.notes || '',
+    });
+    setShowAddCust(true);
+  }
+
+  async function handleSaveCustomer(e: React.FormEvent) {
     e.preventDefault();
-    setCustError('');
+    if (busyAction) return;
+    setBusyAction(true);
     try {
-      const created = await apiFetch<Customer>('/api/customers', {
-        method: 'POST',
-        body: JSON.stringify(newCust),
-      });
-      setNewCust({ name: '', phone: '', city: '', notes: '' });
+      if (editingCustomer) {
+        await apiFetch<Customer>(`/api/customers/${editingCustomer.id}`, {
+          method: 'PATCH',
+          body: JSON.stringify(custForm),
+        });
+        notify('success', 'تم تحديث بيانات الزبونة بنجاح ✓');
+      } else {
+        const created = await apiFetch<Customer>('/api/customers', {
+          method: 'POST',
+          body: JSON.stringify(custForm),
+        });
+        setSelectedId(created.id);
+        notify('success', `تمت إضافة الزبونة وتخصيص كيس رقم #${created.bag_number} ✓`);
+      }
       setShowAddCust(false);
-      await loadAll();
-      setSelectedId(created.id);
+      setEditingCustomer(null);
+      setCustForm({ name: '', phone: '', city: '', notes: '' });
+      invalidateStoreQueries();
       onGlobalRefresh();
     } catch (err: any) {
-      setCustError(err?.message || 'تعذر حفظ الزبونة، تأكد من عدم تكرار رقم الهاتف');
+      notify('error', err?.message || 'تعذر حفظ الزبونة — تأكدي من عدم تكرار رقم الهاتف');
+    } finally {
+      setBusyAction(false);
     }
   }
 
-  function exportCustomersCsv() {
-    const header = ['رقم الكيس', 'اسم الزبونة', 'رقم الواتساب', 'المدينة', 'عدد القطع', 'الإجمالي (ر.س)', 'الإجمالي (ر.ي)', 'المدفوع (ر.س)', 'المتبقي (ر.س)', 'المتبقي (ر.ي)'];
-    const rows = customers.map((c) => [
-      `#${c.bag_number}`,
-      c.name,
-      c.phone,
-      c.city || '',
-      c.totals?.confirmed_count || 0,
-      c.totals?.total_sar || 0,
-      c.totals?.total_yer || 0,
-      c.totals?.paid_sar || 0,
-      c.totals?.remaining_sar || 0,
-      c.totals?.remaining_yer || 0,
-    ]);
-    const csv = '\uFEFF' + [header, ...rows].map((r) => r.map((v) => `"${String(v).replace(/"/g, '""')}"`).join(',')).join('\n');
-    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `my-smart-store-accounts-${new Date().toISOString().slice(0, 10)}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
+  async function handleDeleteCustomer(c: Customer) {
+    if (busyAction) return;
+    const ok = confirm(
+      `هل أنتِ متأكدة من حذف ملف الزبونة «${c.name}» وجميع طلباتها ودفعاتها ورسائلها؟ لا يمكن التراجع عن هذا الإجراء.`
+    );
+    if (!ok) return;
+    setBusyAction(true);
+    try {
+      await apiFetch(`/api/customers/${c.id}`, { method: 'DELETE' });
+      notify('success', `تم حذف ملف الزبونة «${c.name}»`);
+      if (selectedId === c.id) setSelectedId(null);
+      invalidateStoreQueries();
+      onGlobalRefresh();
+    } catch (err: any) {
+      notify('error', err?.message || 'تعذر حذف الزبونة');
+    } finally {
+      setBusyAction(false);
+    }
   }
 
-  async function handleAddItem(e: React.FormEvent) {
-    e.preventDefault();
-    if (!active) return;
-    const fd = new FormData();
-    fd.append('customer_id', String(active.id));
-    Object.entries(itemForm).forEach(([k, v]) => fd.append(k, v));
-    if (itemFile) fd.append('image', itemFile);
-    await apiFetch('/api/order-items', { method: 'POST', body: fd });
-    setShowAddItem(false);
+  // P2-14: Android-safe CSV export via Capacitor Filesystem + Share (and browser download on desktop)
+  async function exportCustomersCsv() {
+    if (busyAction) return;
+    setBusyAction(true);
+    try {
+      const header = [
+        'رقم الكيس',
+        'اسم الزبونة',
+        'رقم الواتساب',
+        'المدينة',
+        'عدد القطع',
+        'الإجمالي (ر.س)',
+        'الإجمالي (ر.ي)',
+        'المدفوع (ر.س)',
+        'المتبقي (ر.س)',
+        'المتبقي (ر.ي)',
+      ];
+      const rows = customers.map((c) => [
+        `#${c.bag_number || ''}`,
+        c.name,
+        c.phone || '',
+        c.city || '',
+        c.totals?.confirmed_count || 0,
+        c.totals?.total_sar || 0,
+        c.totals?.total_yer || 0,
+        c.totals?.paid_sar || 0,
+        c.totals?.remaining_sar || 0,
+        c.totals?.remaining_yer || 0,
+      ]);
+      const csv =
+        '\uFEFF' +
+        [header, ...rows]
+          .map((r) => r.map((v) => `"${String(v).replace(/"/g, '""')}"`).join(','))
+          .join('\n');
+
+      await shareOrDownloadFile({
+        fileName: `my-smart-store-accounts-${new Date().toISOString().slice(0, 10)}.csv`,
+        content: csv,
+        mimeType: 'text/csv;charset=utf-8;',
+        title: 'كشف حسابات الزبونات (CSV)',
+      });
+      notify('success', onAndroid ? 'تم تجهيز ملف الحسابات للمشاركة/الحفظ ✓' : 'تم تنزيل ملف الحسابات (CSV) ✓');
+    } catch (err: any) {
+      if (err?.name !== 'AbortError') {
+        notify('error', err?.message || 'تعذر تصدير ملف الحسابات');
+      }
+    } finally {
+      setBusyAction(false);
+    }
+  }
+
+  function openNewItemModal() {
+    setEditingItem(null);
     setItemForm({
       source_type: 'shein',
       supplier_name: 'SHEIN',
@@ -141,52 +232,229 @@ export default function CustomersView({ onGlobalRefresh }: Props) {
       source_currency: 'SAR',
     });
     setItemFile(null);
-    await loadAll();
-    onGlobalRefresh();
+    setShowAddItem(true);
   }
 
-  async function handleAddPayment(e: React.FormEvent) {
-    e.preventDefault();
-    if (!active) return;
-    await apiFetch(`/api/customers/${active.id}/payments`, {
-      method: 'POST',
-      body: JSON.stringify({ ...payForm, amount: Number(payForm.amount) }),
+  function openEditItemModal(it: OrderItem) {
+    setEditingItem(it);
+    setItemForm({
+      source_type: it.source_type || 'shein',
+      supplier_name: it.supplier_name || (it.source_type === 'shein' ? 'SHEIN' : 'تاجر محلي'),
+      title: it.title || '',
+      sku: it.sku || '',
+      product_url: it.product_url || '',
+      size: it.size || '',
+      color: it.color || '',
+      quantity: String(it.quantity || 1),
+      red_price_sar: String(it.red_price_sar || it.unit_cost_sar || ''),
+      unit_sell_sar: String(it.unit_sell_sar || ''),
+      source_currency: 'SAR',
     });
+    setItemFile(null);
+    setShowAddItem(true);
+  }
+
+  async function handleSaveItem(e: React.FormEvent) {
+    e.preventDefault();
+    if (!active || busyAction) return;
+    setBusyAction(true);
+    try {
+      if (editingItem) {
+        const payload: Record<string, any> = {
+          title: itemForm.title,
+          sku: itemForm.sku,
+          supplier_name: itemForm.supplier_name,
+          product_url: itemForm.product_url,
+          size: itemForm.size,
+          color: itemForm.color,
+          quantity: Math.max(1, Number(itemForm.quantity || 1)),
+        };
+        if (itemForm.source_type === 'shein') {
+          payload.red_price_sar = Number(itemForm.red_price_sar || 0);
+        } else {
+          payload.unit_cost_sar = Number(itemForm.red_price_sar || 0);
+          payload.unit_sell_sar = Number(itemForm.unit_sell_sar || 0);
+        }
+        await apiFetch(`/api/order-items/${editingItem.id}`, {
+          method: 'PATCH',
+          body: JSON.stringify(payload),
+        });
+        notify('success', 'تم تعديل تفاصيل القطعة وحسابها بنجاح ✓');
+      } else {
+        const fd = new FormData();
+        fd.append('customer_id', String(active.id));
+        Object.entries(itemForm).forEach(([k, v]) => fd.append(k, v));
+        if (itemFile) fd.append('image', itemFile);
+        await apiFetch('/api/order-items', { method: 'POST', body: fd });
+        notify('success', 'تمت إضافة القطعة إلى سلة الزبونة ✓');
+      }
+      setShowAddItem(false);
+      setEditingItem(null);
+      setItemFile(null);
+      invalidateStoreQueries();
+      onGlobalRefresh();
+    } catch (err: any) {
+      notify('error', err?.message || 'تعذر حفظ القطعة');
+    } finally {
+      setBusyAction(false);
+    }
+  }
+
+  function openNewPaymentModal() {
+    setEditingPayment(null);
     setPayForm({ amount: '', currency: 'YER', method: 'كريمي', note: '' });
-    setShowPayModal(false);
-    await loadAll();
-    onGlobalRefresh();
+    setShowPayModal(true);
+  }
+
+  function openEditPaymentModal(p: Payment) {
+    setEditingPayment(p);
+    setPayForm({
+      amount: String(p.currency === 'YER' ? p.original_amount ?? p.amount_yer : p.original_amount ?? p.amount_sar),
+      currency: p.currency || 'YER',
+      method: p.method || 'كريمي',
+      note: p.note || '',
+    });
+    setShowPayModal(true);
+  }
+
+  async function handleSavePayment(e: React.FormEvent) {
+    e.preventDefault();
+    if (!active || busyAction) return;
+    setBusyAction(true);
+    try {
+      const payload = { ...payForm, amount: Number(payForm.amount) };
+      if (editingPayment) {
+        await apiFetch(`/api/payments/${editingPayment.id}`, {
+          method: 'PATCH',
+          body: JSON.stringify(payload),
+        });
+        notify('success', 'تم تعديل الدفعة المالية وإعادة احتساب المتبقي ✓');
+      } else {
+        await apiFetch(`/api/customers/${active.id}/payments`, {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        notify('success', 'تم تسجيل الدفعة وخصمها من حساب الزبونة ✓');
+      }
+      setPayForm({ amount: '', currency: 'YER', method: 'كريمي', note: '' });
+      setEditingPayment(null);
+      setShowPayModal(false);
+      invalidateStoreQueries();
+      onGlobalRefresh();
+    } catch (err: any) {
+      notify('error', err?.message || 'تعذر حفظ الدفعة المالية');
+    } finally {
+      setBusyAction(false);
+    }
+  }
+
+  async function handleDeletePayment(p: Payment) {
+    if (busyAction) return;
+    const label = p.currency === 'YER' ? fmtYer(p.amount_yer) : fmtSar(p.amount_sar);
+    if (!confirm(`هل أنتِ متأكدة من حذف هذه الدفعة (${label})؟`)) return;
+    setBusyAction(true);
+    try {
+      await apiFetch(`/api/payments/${p.id}`, { method: 'DELETE' });
+      notify('success', 'تم حذف الدفعة المالية وتحديث الرصيد');
+      invalidateStoreQueries();
+      onGlobalRefresh();
+    } catch (err: any) {
+      notify('error', err?.message || 'تعذر حذف الدفعة');
+    } finally {
+      setBusyAction(false);
+    }
   }
 
   async function updateItemStatus(itemId: number, status: string) {
-    await apiFetch(`/api/order-items/${itemId}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ status }),
-    });
-    await loadAll();
-    onGlobalRefresh();
+    if (busyAction) return;
+    setBusyAction(true);
+    try {
+      await apiFetch(`/api/order-items/${itemId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status }),
+      });
+      notify('success', `تم تحديث حالة القطعة إلى «${STATUS_META[status]?.label || status}» ✓`);
+      invalidateStoreQueries();
+      onGlobalRefresh();
+    } catch (err: any) {
+      notify('error', err?.message || 'تعذر تحديث حالة القطعة');
+    } finally {
+      setBusyAction(false);
+    }
   }
 
-  async function deleteItem(itemId: number) {
-    await apiFetch(`/api/order-items/${itemId}`, { method: 'DELETE' });
-    await loadAll();
-    onGlobalRefresh();
+  async function deleteItem(it: OrderItem) {
+    if (busyAction) return;
+    if (!confirm(`هل أنتِ متأكدة من حذف القطعة «${it.title}» من السلة؟`)) return;
+    setBusyAction(true);
+    try {
+      await apiFetch(`/api/order-items/${it.id}`, { method: 'DELETE' });
+      notify('success', 'تم حذف القطعة من السلة');
+      invalidateStoreQueries();
+      onGlobalRefresh();
+    } catch (err: any) {
+      notify('error', err?.message || 'تعذر حذف القطعة');
+    } finally {
+      setBusyAction(false);
+    }
   }
 
   async function sendWhatsAppInvoice() {
-    if (!active) return;
+    if (!active || sendingInvoice) return;
     setSendingInvoice(true);
-    setInvoiceFeedback('');
     try {
       const res = await apiFetch(`/api/customers/${active.id}/send-invoice`, { method: 'POST' });
       if (res.delivery?.delivered) {
-        setInvoiceFeedback('تم إرسال الفاتورة بنجاح إلى واتساب الزبونة ✓');
+        notify('success', 'تم إرسال الفاتورة بنجاح إلى واتساب الزبونة ✓');
       } else {
         openWhatsAppDirect(active.phone, res.invoiceText || '');
-        setInvoiceFeedback('تم فتح محادثة الزبونة في واتساب مع الفاتورة جاهزة للإرسال ✓');
+        notify('info', 'تم فتح محادثة الزبونة في واتساب مع الفاتورة جاهزة للإرسال');
       }
+      invalidateStoreQueries();
+    } catch (err: any) {
+      notify('error', err?.message || 'تعذر إرسال الفاتورة');
     } finally {
       setSendingInvoice(false);
+    }
+  }
+
+  // P2-14: Android WebView-safe invoice sharing/saving (since window.print() is unavailable inside Capacitor WebView)
+  async function handleShareOrPrintInvoice() {
+    if (!active) return;
+    if (!onAndroid && typeof window.print === 'function') {
+      window.print();
+      return;
+    }
+    const items = (active.items || []).filter((i) => i.status !== 'quoted' && i.status !== 'cancelled');
+    const html = `<!doctype html>
+<html lang="ar" dir="rtl"><head><meta charset="utf-8"><title>فاتورة ${active.name}</title>
+<style>body{font-family:sans-serif;padding:20px;color:#1e293b}h1{color:#be123c;margin:0}table{width:100%;border-collapse:collapse;margin-top:16px}th,td{border:1px solid #e2e8f0;padding:8px;text-align:right;font-size:13px}th{background:#fff1f2}.sum{margin-top:16px;font-weight:bold;line-height:1.8}</style>
+</head><body>
+<h1>فاتورة طلبات — ${active.name} (كيس #${active.bag_number || ''})</h1>
+<p>التاريخ: ${formatLocalDateOnly(new Date().toISOString())}</p>
+<table><thead><tr><th>#</th><th>القطعة</th><th>الكمية</th><th>سعودي</th><th>يمني</th></tr></thead><tbody>
+${items
+  .map(
+    (it, idx) =>
+      `<tr><td>${idx + 1}</td><td>${it.title}${it.size ? ` (${it.size})` : ''}</td><td>${it.quantity}</td><td>${fmtSar(it.total_sell_sar)}</td><td>${fmtYer(it.total_sell_yer)}</td></tr>`
+  )
+  .join('')}
+</tbody></table>
+<div class="sum">
+<div>الإجمالي الكلي: ${fmtSar(active.totals?.total_sar)} — ${fmtYer(active.totals?.total_yer)}</div>
+<div>المدفوع: ${fmtSar(active.totals?.paid_sar)} — ${fmtYer(active.totals?.paid_yer)}</div>
+<div>المتبقي للدفع: ${fmtSar(active.totals?.remaining_sar)} — ${fmtYer(active.totals?.remaining_yer)}</div>
+</div></body></html>`;
+    try {
+      await shareOrDownloadFile({
+        fileName: `invoice-bag-${active.bag_number || active.id}.html`,
+        content: html,
+        mimeType: 'text/html;charset=utf-8',
+        title: `فاتورة ${active.name}`,
+      });
+      notify('success', 'تم تجهيز الفاتورة للحفظ أو المشاركة ✓');
+    } catch (err: any) {
+      if (err?.name !== 'AbortError') notify('error', err?.message || 'تعذر مشاركة الفاتورة');
     }
   }
 
@@ -199,22 +467,26 @@ export default function CustomersView({ onGlobalRefresh }: Props) {
             لكل زبونة ملف مستقل برقم كيس ثابت، أرشفة لكل صور طلباتها، حساب تلقائي بالريال السعودي واليمني، وسجل عربون ومتبقي
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <PageRefreshBar
+            updatedAt={customersQuery.dataUpdatedAt}
+            isFetching={customersQuery.isFetching}
+            onRefresh={() => customersQuery.refetch()}
+          />
           {customers.length > 0 && (
             <button
               type="button"
+              disabled={busyAction}
               onClick={exportCustomersCsv}
-              className="flex items-center gap-1.5 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 px-3.5 py-2 rounded-xl text-xs font-bold shadow-xs cursor-pointer"
+              className="flex items-center gap-1.5 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 px-3.5 py-2 rounded-xl text-xs font-bold shadow-xs cursor-pointer disabled:opacity-50"
             >
               <Download className="w-4 h-4" />
-              تصدير Excel (CSV)
+              تصدير الحسابات (CSV)
             </button>
           )}
           <button
-            onClick={() => {
-              setCustError('');
-              setShowAddCust(true);
-            }}
+            type="button"
+            onClick={openNewCustomerModal}
             className="flex items-center gap-2 bg-rose-600 hover:bg-rose-700 text-white px-4 py-2 rounded-xl text-xs font-bold shadow-sm cursor-pointer"
           >
             <UserPlus className="w-4 h-4" />
@@ -238,7 +510,8 @@ export default function CustomersView({ onGlobalRefresh }: Props) {
               <div className="text-center py-10 text-xs text-slate-400 space-y-2">
                 <p className="font-semibold text-slate-500">لا توجد زبونات مسجلات بعد</p>
                 <button
-                  onClick={() => setShowAddCust(true)}
+                  type="button"
+                  onClick={openNewCustomerModal}
                   className="bg-rose-600 text-white px-3.5 py-1.5 rounded-xl font-bold cursor-pointer"
                 >
                   + إضافة أول زبونة
@@ -248,6 +521,7 @@ export default function CustomersView({ onGlobalRefresh }: Props) {
             {filtered.map((c) => (
               <button
                 key={c.id}
+                type="button"
                 onClick={() => setSelectedId(c.id)}
                 className={`w-full text-right p-3.5 rounded-xl border transition cursor-pointer ${
                   selectedId === c.id
@@ -293,37 +567,54 @@ export default function CustomersView({ onGlobalRefresh }: Props) {
               <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-5">
                 <div className="flex flex-wrap items-start justify-between gap-4">
                   <div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <span className="px-2.5 py-1 rounded-xl bg-rose-600 text-white text-sm font-extrabold">
                         كيس رقم #{active.bag_number}
                       </span>
                       <h2 className="text-lg font-extrabold text-slate-900">{active.name}</h2>
+                      <button
+                        type="button"
+                        onClick={() => openEditCustomerModal(active)}
+                        className="p-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 cursor-pointer"
+                        title="تعديل بيانات الزبونة"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busyAction}
+                        onClick={() => handleDeleteCustomer(active)}
+                        className="p-1.5 rounded-lg bg-red-50 hover:bg-red-100 text-red-600 cursor-pointer disabled:opacity-50"
+                        title="حذف ملف الزبونة"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
                     </div>
                     <p className="text-xs text-slate-500 mt-1">
-                      واتساب: {active.phone} {active.city && `• ${active.city}`} {active.notes && `• ${active.notes}`}
+                      واتساب: {active.phone || 'غير محدد'} {active.city && `• ${active.city}`} {active.notes && `• ${active.notes}`}
                     </p>
                   </div>
 
                   <div className="flex flex-wrap gap-2">
                     <button
-                      onClick={() => setShowAddItem(true)}
+                      type="button"
+                      onClick={openNewItemModal}
                       className="flex items-center gap-1.5 bg-rose-600 hover:bg-rose-700 text-white px-3.5 py-2 rounded-xl text-xs font-bold cursor-pointer"
                     >
                       <Plus className="w-4 h-4" />
                       إضافة قطعة للسلة
                     </button>
                     <button
-                      onClick={() => setShowPayModal(true)}
+                      type="button"
+                      onClick={openNewPaymentModal}
                       className="flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white px-3.5 py-2 rounded-xl text-xs font-bold cursor-pointer"
                     >
                       <Wallet className="w-4 h-4" />
                       تسجيل عربون / دفعة
                     </button>
                     <button
-                      onClick={() => {
-                        setInvoiceFeedback('');
-                        setShowInvoice(true);
-                      }}
+                      type="button"
+                      onClick={() => setShowInvoice(true)}
                       className="flex items-center gap-1.5 bg-slate-900 hover:bg-slate-800 text-white px-3.5 py-2 rounded-xl text-xs font-bold cursor-pointer"
                     >
                       <Receipt className="w-4 h-4" />
@@ -404,6 +695,7 @@ export default function CustomersView({ onGlobalRefresh }: Props) {
                           </div>
                           <div className="flex items-center gap-1.5">
                             <select
+                              disabled={busyAction}
                               value={it.status}
                               onChange={(e) => updateItemStatus(it.id, e.target.value)}
                               className={`text-[11px] font-bold px-2 py-1 rounded-lg border-0 cursor-pointer ${
@@ -417,8 +709,19 @@ export default function CustomersView({ onGlobalRefresh }: Props) {
                               ))}
                             </select>
                             <button
-                              onClick={() => deleteItem(it.id)}
-                              className="p-1.5 text-slate-400 hover:text-red-600 rounded-lg cursor-pointer"
+                              type="button"
+                              onClick={() => openEditItemModal(it)}
+                              className="p-1.5 text-slate-500 hover:text-indigo-600 hover:bg-indigo-50 rounded-lg cursor-pointer"
+                              title="تعديل القطعة"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busyAction}
+                              onClick={() => deleteItem(it)}
+                              className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg cursor-pointer disabled:opacity-50"
+                              title="حذف القطعة"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
                             </button>
@@ -436,7 +739,7 @@ export default function CustomersView({ onGlobalRefresh }: Props) {
                   <h3 className="font-bold text-sm text-slate-900 mb-3">سجل العربون والدفعات</h3>
                   <div className="space-y-2">
                     {active.payments.map((p) => (
-                      <div key={p.id} className="flex items-center justify-between p-2.5 rounded-xl bg-emerald-50/60 border border-emerald-100 text-xs">
+                      <div key={p.id} className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl bg-emerald-50/60 border border-emerald-100 text-xs">
                         <div>
                           <span className="font-extrabold text-emerald-800">
                             {p.currency === 'YER' ? fmtYer(p.amount_yer) : fmtSar(p.amount_sar)}
@@ -446,7 +749,26 @@ export default function CustomersView({ onGlobalRefresh }: Props) {
                           </span>
                           {p.note && <span className="text-slate-500"> — {p.note}</span>}
                         </div>
-                        <span className="text-slate-400">{p.created_at?.slice(0, 10)}</span>
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-slate-400">{formatLocalDateOnly(p.created_at)}</span>
+                          <button
+                            type="button"
+                            onClick={() => openEditPaymentModal(p)}
+                            className="p-1 text-slate-500 hover:text-indigo-600 hover:bg-white rounded-md cursor-pointer"
+                            title="تعديل الدفعة"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busyAction}
+                            onClick={() => handleDeletePayment(p)}
+                            className="p-1 text-slate-400 hover:text-red-600 hover:bg-white rounded-md cursor-pointer disabled:opacity-50"
+                            title="حذف الدفعة"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
                       </div>
                     ))}
                   </div>
@@ -457,85 +779,94 @@ export default function CustomersView({ onGlobalRefresh }: Props) {
         </div>
       </div>
 
-      {/* Add Customer Modal */}
+      {/* Add / Edit Customer Modal */}
       {showAddCust && (
         <div className="fixed inset-0 bg-slate-900/50 z-50 flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl">
             <div className="flex justify-between items-center mb-4">
-              <h3 className="font-extrabold text-slate-900">إضافة زبونة جديدة</h3>
-              <button onClick={() => setShowAddCust(false)} className="cursor-pointer"><X className="w-5 h-5" /></button>
+              <h3 className="font-extrabold text-slate-900">
+                {editingCustomer ? `تعديل بيانات الزبونة — ${editingCustomer.name}` : 'إضافة زبونة جديدة'}
+              </h3>
+              <button type="button" onClick={() => setShowAddCust(false)} className="cursor-pointer"><X className="w-5 h-5" /></button>
             </div>
-            <form onSubmit={handleCreateCustomer} className="space-y-3">
+            <form onSubmit={handleSaveCustomer} className="space-y-3">
               <input
                 required
-                placeholder="اسم الزبونة (مثلاً: أم محمد)"
-                value={newCust.name}
-                onChange={(e) => setNewCust({ ...newCust, name: e.target.value })}
+                placeholder="اسم الزبونة"
+                value={custForm.name}
+                onChange={(e) => setCustForm({ ...custForm, name: e.target.value })}
                 className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"
               />
               <input
                 required
                 placeholder="رقم الواتساب (مثلاً: 967771234567)"
-                value={newCust.phone}
-                onChange={(e) => setNewCust({ ...newCust, phone: e.target.value })}
+                value={custForm.phone}
+                onChange={(e) => setCustForm({ ...custForm, phone: e.target.value })}
                 className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"
               />
               <input
                 placeholder="المدينة / المنطقة (اختياري)"
-                value={newCust.city}
-                onChange={(e) => setNewCust({ ...newCust, city: e.target.value })}
+                value={custForm.city}
+                onChange={(e) => setCustForm({ ...custForm, city: e.target.value })}
                 className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"
               />
               <input
                 placeholder="ملاحظات (مثلاً: تفضل الدفع باليمني)"
-                value={newCust.notes}
-                onChange={(e) => setNewCust({ ...newCust, notes: e.target.value })}
+                value={custForm.notes}
+                onChange={(e) => setCustForm({ ...custForm, notes: e.target.value })}
                 className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"
               />
-              {custError && (
-                <div className="p-2.5 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs font-bold">
-                  {custError}
-                </div>
-              )}
-              <button type="submit" className="w-full bg-rose-600 text-white py-2.5 rounded-xl font-bold text-sm cursor-pointer">
-                حفظ الزبونة وتخصيص رقم كيس لها
+              <button
+                type="submit"
+                disabled={busyAction}
+                className="w-full bg-rose-600 hover:bg-rose-700 text-white py-2.5 rounded-xl font-bold text-sm cursor-pointer disabled:opacity-50"
+              >
+                {busyAction
+                  ? 'جاري الحفظ...'
+                  : editingCustomer
+                  ? 'حفظ تعديلات الزبونة'
+                  : 'حفظ الزبونة وتخصيص رقم كيس لها'}
               </button>
             </form>
           </div>
         </div>
       )}
 
-      {/* Add Order Item Modal */}
+      {/* Add / Edit Order Item Modal */}
       {showAddItem && active && (
         <div className="fixed inset-0 bg-slate-900/50 z-50 flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl max-h-[90vh] overflow-y-auto">
             <div className="flex justify-between items-center mb-4">
-              <h3 className="font-extrabold text-slate-900">إضافة قطعة لسلة {active.name}</h3>
-              <button onClick={() => setShowAddItem(false)} className="cursor-pointer"><X className="w-5 h-5" /></button>
+              <h3 className="font-extrabold text-slate-900">
+                {editingItem ? `تعديل قطعة — ${editingItem.title}` : `إضافة قطعة لسلة ${active.name}`}
+              </h3>
+              <button type="button" onClick={() => setShowAddItem(false)} className="cursor-pointer"><X className="w-5 h-5" /></button>
             </div>
-            <form onSubmit={handleAddItem} className="space-y-3">
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={() => setItemForm({ ...itemForm, source_type: 'shein', supplier_name: 'SHEIN' })}
-                  className={`py-2 rounded-xl text-xs font-bold border cursor-pointer ${
-                    itemForm.source_type === 'shein' ? 'bg-slate-900 text-white border-slate-900' : 'bg-white text-slate-600'
-                  }`}
-                >
-                  طلب من شي إن (SHEIN)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setItemForm({ ...itemForm, source_type: 'supplier', supplier_name: 'تاجر محلي' })}
-                  className={`py-2 rounded-xl text-xs font-bold border cursor-pointer ${
-                    itemForm.source_type === 'supplier' ? 'bg-purple-600 text-white border-purple-600' : 'bg-white text-slate-600'
-                  }`}
-                >
-                  منتج من تاجر محلي
-                </button>
-              </div>
+            <form onSubmit={handleSaveItem} className="space-y-3">
+              {!editingItem && (
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setItemForm({ ...itemForm, source_type: 'shein', supplier_name: 'SHEIN' })}
+                    className={`py-2 rounded-xl text-xs font-bold border cursor-pointer ${
+                      itemForm.source_type === 'shein' ? 'bg-slate-900 text-white border-slate-900' : 'bg-white text-slate-600'
+                    }`}
+                  >
+                    طلب من شي إن (SHEIN)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setItemForm({ ...itemForm, source_type: 'supplier', supplier_name: 'تاجر محلي' })}
+                    className={`py-2 rounded-xl text-xs font-bold border cursor-pointer ${
+                      itemForm.source_type === 'supplier' ? 'bg-purple-600 text-white border-purple-600' : 'bg-white text-slate-600'
+                    }`}
+                  >
+                    منتج من تاجر محلي
+                  </button>
+                </div>
+              )}
 
-              {itemForm.source_type === 'supplier' && catalog.length > 0 && (
+              {!editingItem && itemForm.source_type === 'supplier' && catalog.length > 0 && (
                 <div>
                   <label className="block text-xs font-bold text-slate-600 mb-1">اختاري من كتالوج التجار (اختياري)</label>
                   <select
@@ -648,29 +979,37 @@ export default function CustomersView({ onGlobalRefresh }: Props) {
                 )}
               </div>
 
-              <label className="flex items-center gap-2 border border-dashed border-slate-300 rounded-xl p-3 text-xs text-slate-600 cursor-pointer">
-                <ImageIcon className="w-4 h-4 text-rose-500" />
-                <span>{itemFile ? itemFile.name : 'إرفاق صورة القطعة (تظهر في الفاتورة وعند الفرز)'}</span>
-                <input type="file" accept="image/*" className="hidden" onChange={(e) => setItemFile(e.target.files?.[0] || null)} />
-              </label>
+              {!editingItem && (
+                <label className="flex items-center gap-2 border border-dashed border-slate-300 rounded-xl p-3 text-xs text-slate-600 cursor-pointer">
+                  <ImageIcon className="w-4 h-4 text-rose-500" />
+                  <span>{itemFile ? itemFile.name : 'إرفاق صورة القطعة (تظهر في الفاتورة وعند الفرز)'}</span>
+                  <input type="file" accept="image/*" className="hidden" onChange={(e) => setItemFile(e.target.files?.[0] || null)} />
+                </label>
+              )}
 
-              <button type="submit" className="w-full bg-rose-600 text-white py-2.5 rounded-xl font-bold text-sm cursor-pointer">
-                حفظ وأرشفة في سلة الزبونة
+              <button
+                type="submit"
+                disabled={busyAction}
+                className="w-full bg-rose-600 hover:bg-rose-700 text-white py-2.5 rounded-xl font-bold text-sm cursor-pointer disabled:opacity-50"
+              >
+                {busyAction ? 'جاري الحفظ...' : editingItem ? 'حفظ تعديلات القطعة' : 'حفظ وأرشفة في سلة الزبونة'}
               </button>
             </form>
           </div>
         </div>
       )}
 
-      {/* Record Payment Modal */}
+      {/* Record / Edit Payment Modal */}
       {showPayModal && active && (
         <div className="fixed inset-0 bg-slate-900/50 z-50 flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl">
             <div className="flex justify-between items-center mb-4">
-              <h3 className="font-extrabold text-slate-900">تسجيل عربون / دفعة — {active.name}</h3>
-              <button onClick={() => setShowPayModal(false)} className="cursor-pointer"><X className="w-5 h-5" /></button>
+              <h3 className="font-extrabold text-slate-900">
+                {editingPayment ? `تعديل دفعة مالية — ${active.name}` : `تسجيل عربون / دفعة — ${active.name}`}
+              </h3>
+              <button type="button" onClick={() => setShowPayModal(false)} className="cursor-pointer"><X className="w-5 h-5" /></button>
             </div>
-            <form onSubmit={handleAddPayment} className="space-y-3">
+            <form onSubmit={handleSavePayment} className="space-y-3">
               <div className="flex gap-2">
                 <input
                   required
@@ -707,8 +1046,12 @@ export default function CustomersView({ onGlobalRefresh }: Props) {
                 onChange={(e) => setPayForm({ ...payForm, note: e.target.value })}
                 className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"
               />
-              <button type="submit" className="w-full bg-emerald-600 text-white py-2.5 rounded-xl font-bold text-sm cursor-pointer">
-                حفظ الدفعة وخصمها من الحساب
+              <button
+                type="submit"
+                disabled={busyAction}
+                className="w-full bg-emerald-600 hover:bg-emerald-700 text-white py-2.5 rounded-xl font-bold text-sm cursor-pointer disabled:opacity-50"
+              >
+                {busyAction ? 'جاري الحفظ...' : editingPayment ? 'حفظ تعديل الدفعة' : 'حفظ الدفعة وخصمها من الحساب'}
               </button>
             </form>
           </div>
@@ -721,7 +1064,7 @@ export default function CustomersView({ onGlobalRefresh }: Props) {
           <div className="bg-white rounded-2xl max-w-xl w-full p-6 shadow-2xl max-h-[92vh] overflow-y-auto">
             <div className="flex justify-between items-center mb-4 no-print">
               <h3 className="font-extrabold text-slate-900">الفاتورة المصوّرة للزبونة</h3>
-              <button onClick={() => setShowInvoice(false)} className="cursor-pointer"><X className="w-5 h-5" /></button>
+              <button type="button" onClick={() => setShowInvoice(false)} className="cursor-pointer"><X className="w-5 h-5" /></button>
             </div>
 
             <div className="border-2 border-rose-100 rounded-2xl p-5 bg-gradient-to-b from-rose-50/40 to-white">
@@ -777,28 +1120,23 @@ export default function CustomersView({ onGlobalRefresh }: Props) {
               </div>
             </div>
 
-            {invoiceFeedback && (
-              <div className="mt-3 p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-bold flex items-center gap-2 no-print">
-                <CheckCircle2 className="w-4 h-4 shrink-0" />
-                {invoiceFeedback}
-              </div>
-            )}
-
-            <div className="flex items-center gap-2 mt-4 no-print">
+            <div className="flex flex-wrap items-center gap-2 mt-4 no-print">
               <button
+                type="button"
                 disabled={sendingInvoice}
                 onClick={sendWhatsAppInvoice}
-                className="flex-1 flex items-center justify-center gap-2 bg-emerald-600 hover:bg-emerald-700 text-white py-2.5 rounded-xl text-sm font-bold cursor-pointer"
+                className="flex-1 flex items-center justify-center gap-2 bg-emerald-600 hover:bg-emerald-700 text-white py-2.5 rounded-xl text-sm font-bold cursor-pointer disabled:opacity-50"
               >
                 <Send className="w-4 h-4" />
                 {sendingInvoice ? 'جاري الإرسال...' : 'إرسال الفاتورة على واتساب الزبونة'}
               </button>
               <button
-                onClick={() => window.print()}
+                type="button"
+                onClick={handleShareOrPrintInvoice}
                 className="flex items-center gap-1.5 bg-slate-100 hover:bg-slate-200 text-slate-800 px-4 py-2.5 rounded-xl text-sm font-bold cursor-pointer"
               >
-                <Printer className="w-4 h-4" />
-                طباعة / PDF
+                {onAndroid ? <Share2 className="w-4 h-4" /> : <Printer className="w-4 h-4" />}
+                {onAndroid ? 'حفظ / مشاركة الفاتورة' : 'طباعة'}
               </button>
             </div>
           </div>

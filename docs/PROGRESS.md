@@ -11,8 +11,8 @@
 
 ## سجل الفروع وطلبات الدمج (Stacked Branches & PRs — بدون دمج في `main` قبل «اعتمد»)
 - **المستودع النشط ذو الصلاحية الكاملة:** `https://github.com/muheialdain-cyber/My-Smart-Store` (متفرع من `mohy4793-commits/My-Smart-Store`).
-- **فرع المرحلة 1:** `phase-1-whatsapp-storage` (مبني على `main`) — PR: قيد الإنشاء بعد اكتمال اختبارات المرحلة 1.
-- **فرع المرحلة 2:** `phase-2-ui-react-query` (مبني على `phase-1-whatsapp-storage`) — PR: لم يبدأ بعد.
+- **فرع المرحلة 1:** `phase-1-whatsapp-storage` (مبني على `main`) — PR: [#1](https://github.com/muheialdain-cyber/My-Smart-Store/pull/1) (مفتوح بانتظار «اعتمد»).
+- **فرع المرحلة 2:** `phase-2-ui-react-query` (مبني على `phase-1-whatsapp-storage`) — PR: قيد الفتح بعد اكتمال اختبارات المرحلة 2.
 - **فرع المرحلة 3:** `phase-3-accounting-bot-orders` (مبني على `phase-2-ui-react-query`) — PR: لم يبدأ بعد.
 - **فرع المرحلة 4:** `phase-4-security-release-2.0` (مبني على `phase-3-accounting-bot-orders`) — PR: لم يبدأ بعد.
 
@@ -109,20 +109,20 @@
 
 | الرمز | البند | الحالة | الدليل / السبب |
 |---|---|---|---|
-| `P2-1` | اعتماد `@tanstack/react-query` لكل الصفحات (تحديث تلقائي، بعد كل عملية، عند العودة للتطبيق، زر تحديث ووقت آخر تحديث) | لم يتم مع السبب | مؤجل للمرحلة 2 |
-| `P2-2` | تحديث رسائل المحادثة المفتوحة دون مسح مسودة التعديل ودون سحب الشاشة أثناء قراءة رسائل سابقة | لم يتم مع السبب | مؤجل للمرحلة 2 |
-| `P2-3` | تحديث حالة واتساب في `SettingsView` باستمرار وليس أثناء الربط فقط | لم يتم مع السبب | مؤجل للمرحلة 2 |
-| `P2-4` | منع مسح التعديلات غير المحفوظة في الإعدادات عند العودة إلى التطبيق | لم يتم مع السبب | مؤجل للمرحلة 2 |
-| `P2-5` | معالجة جميع الإشعارات والرسائل العالقة (`waErr`, `lastError`, `statusNotice`, `savedNotice`) بنظام إشعارات موحّد يختفي تلقائياً ويبقي الأخطاء التي تتطلب إجراءً | لم يتم مع السبب | مؤجل للمرحلة 2 |
-| `P2-6` | ترتيب قائمة المحادثات في الهاتف من الأحدث مع عدّاد الرسائل غير المقروءة | لم يتم مع السبب | مؤجل للمرحلة 2 |
-| `P2-7` | إضافة «المحادثات» إلى الشريط السفلي، وعرض القائمة أولاً في الجوال ثم المحادثة بملء الشاشة مع زر رجوع | لم يتم مع السبب | مؤجل للمرحلة 2 |
-| `P2-8` | إصلاح الشاشة البيضاء (`removeChild`) في كاميرا `SorterView` باستخدام `@capacitor-mlkit/barcode-scanning@7.5.0` للأندرويد وفصل حاوية الكاميرا في المتصفح | لم يتم مع السبب | مؤجل للمرحلة 2 |
-| `P2-9` | إضافة `react-error-boundary` برسالة عربية واضحة وزر إعادة المحاولة | لم يتم مع السبب | مؤجل للمرحلة 2 |
-| `P2-10` | إضافة التعديل والحذف مع تأكيد: للزبونة، القطعة، منتج الكتالوج، الدفعة المالية، وإنهاء دفعة الشراء وتسليمها | لم يتم مع السبب | مؤجل للمرحلة 2 |
-| `P2-11` | عرض خطأ واضح لكل عملية فاشلة وتعطيل الأزرار أثناء التنفيذ لمنع التكرار | لم يتم مع السبب | مؤجل للمرحلة 2 |
-| `P2-12` | إصلاح حفظ صورة منتج الكتالوج في الهاتف (`image_url`) | لم يتم مع السبب | مؤجل للمرحلة 2 |
-| `P2-13` | إصلاح حفظ وعرض الوقت بالتوقيت المحلي الصحيح للسجلات القديمة والجديدة بدل UTC | لم يتم مع السبب | مؤجل للمرحلة 2 |
-| `P2-14` | إصلاح تصدير CSV والفواتير/الطباعة في WebView باستخدام حفظ الملفات والمشاركة في أندرويد + اختبارات Playwright بمقاس `390×844` لكل الصفحات دون أخطاء Console | لم يتم مع السبب | مؤجل للمرحلة 2 |
+| `P2-1` | اعتماد `@tanstack/react-query` لكل الصفحات (تحديث تلقائي، بعد كل عملية، عند العودة للتطبيق، زر تحديث ووقت آخر تحديث) | تم مع الدليل | `@tanstack/react-query@5.109.0` + `src/queryClient.ts` + `src/components/PageRefreshBar.tsx` في كل الصفحات الثمان (`App`, `DashboardView`, `ChatsView`, `CustomersView`, `SheinPricerView`, `CatalogView`, `BatchesView`, `SorterView`, `SettingsView`) — مثبت في `npm run test:phase2` |
+| `P2-2` | تحديث رسائل المحادثة المفتوحة دون مسح مسودة التعديل ودون سحب الشاشة أثناء قراءة رسائل سابقة | تم مع الدليل | `src/components/ChatsView.tsx` (دمج `draftEdits` للمسودات الجديدة فقط + مراقبة `isNearBottomRef` قبل التمرير) — مثبت في اختبار Playwright `scripts/test-phase2-playwright.mjs` |
+| `P2-3` | تحديث حالة واتساب في `SettingsView` باستمرار وليس أثناء الربط فقط | تم مع الدليل | `src/components/SettingsView.tsx` (`waQuery` بفاصل 2.5 ث أثناء الربط و5 ث باستمرار مع تنظيف تلقائي للأخطاء عند الاتصال) — مثبت في `npm run test:phase2` |
+| `P2-4` | منع مسح التعديلات غير المحفوظة في الإعدادات عند العودة إلى التطبيق | تم مع الدليل | `src/components/SettingsView.tsx` (`isDirtyRef` يمنع استبدال نموذج الإعدادات عند التحديث أو عودة التركيز) — مثبت في اختبار Playwright `scripts/test-phase2-playwright.mjs` |
+| `P2-5` | معالجة جميع الإشعارات والرسائل العالقة (`waErr`, `lastError`, `statusNotice`, `savedNotice`) بنظام إشعارات موحّد يختفي تلقائياً ويبقي الأخطاء التي تتطلب إجراءً | تم مع الدليل | `src/components/ToastProvider.tsx` مدمج في `main.tsx` وكل الواجهات، مع إغلاق `waErr` تلقائياً عند نجاح الاتصال أو يدوياً عبر زر الإغلاق |
+| `P2-6` | ترتيب قائمة المحادثات في الهاتف من الأحدث مع عدّاد الرسائل غير المقروءة | تم مع الدليل | `server/db.mjs` (`unread_count`) + `server/whatsapp.mjs` + `server/index.mjs` + `src/demoStore.ts` + فرز `last_message_at` DESC وشارة غير المقروء الخضراء في `src/components/ChatsView.tsx` |
+| `P2-7` | إضافة «المحادثات» إلى الشريط السفلي، وعرض القائمة أولاً في الجوال ثم المحادثة بملء الشاشة مع زر رجوع | تم مع الدليل | `src/App.tsx` (زر «المحادثات» في الشريط السفلي مع عدّاد) + `src/components/ChatsView.tsx` (`mobileShowThread` مع زر «رجوع للقائمة») — مثبت في Playwright بمقاس `390×844` |
+| `P2-8` | إصلاح الشاشة البيضاء (`removeChild`) في كاميرا `SorterView` باستخدام `@capacitor-mlkit/barcode-scanning@7.5.0` للأندرويد وفصل حاوية الكاميرا في المتصفح | تم مع الدليل | `src/components/SorterView.tsx` (استخدام `@capacitor-mlkit/barcode-scanning@7.5.0` على الأندرويد وفصل `#smart-store-barcode-host` الفارغة تماماً عن محتوى React) — مثبت في `scripts/test-phase2-playwright.mjs` دون أي خطأ `removeChild` |
+| `P2-9` | إضافة `react-error-boundary` برسالة عربية واضحة وزر إعادة المحاولة | تم مع الدليل | `react-error-boundary@6.1.7` مدمجة في `src/main.tsx` مع شاشة خطأ عربية وزر «إعادة المحاولة الآن» |
+| `P2-10` | إضافة التعديل والحذف مع تأكيد: للزبونة، القطعة، منتج الكتالوج، الدفعة المالية، وإنهاء دفعة الشراء وتسليمها | تم مع الدليل | مسارات `PATCH /api/payments/:id`, `PATCH /api/catalog/:id`, `DELETE /api/batches/:id`, `completed` في `server/index.mjs` و`src/demoStore.ts` + نماذج التعديل والحذف بتأكيد في `CustomersView`, `CatalogView`, `BatchesView` — مثبت في `npm run test:phase2` |
+| `P2-11` | عرض خطأ واضح لكل عملية فاشلة وتعطيل الأزرار أثناء التنفيذ لمنع التكرار | تم مع الدليل | حالات `busy` / `disabled` + `notify('error', ...)` في جميع نماذج وأزرار الواجهات الثمان |
+| `P2-12` | إصلاح حفظ صورة منتج الكتالوج في الهاتف (`image_url`) | تم مع الدليل | `src/demoStore.ts` يحفظ ملف الصورة عبر `saveMediaFileOnDevice` عند إضافة أو تعديل منتج الكتالوج في الهاتف + دعم تحديث الصورة في `CatalogView.tsx` |
+| `P2-13` | إصلاح حفظ وعرض الوقت بالتوقيت المحلي الصحيح للسجلات القديمة والجديدة بدل UTC | تم مع الدليل | `src/utils/dateTime.ts` (`parseStoreDate`, `formatLocalDateTimeDisplay`, `formatLocalDateOnly`) مستخدمة في `ChatsView`, `CustomersView`, `SettingsView`, `PageRefreshBar` |
+| `P2-14` | إصلاح تصدير CSV والفواتير/الطباعة في WebView باستخدام حفظ الملفات والمشاركة في أندرويد + اختبارات Playwright بمقاس `390×844` لكل الصفحات دون أخطاء Console | تم مع الدليل | `CustomersView.tsx` يستخدم `shareOrDownloadFile` لملف CSV والفاتورة في WebView + نجاح `npm run test:phase2` بمقاس `390×844` لكل الصفحات الثمان مع 0 أخطاء Console وحفظ 9 لقطات في `docs/screenshots/phase2/` |
 
 ---
 

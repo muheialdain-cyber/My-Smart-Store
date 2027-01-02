@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import {
   Search,
   Sparkles,
@@ -12,13 +13,17 @@ import {
   Loader2,
 } from 'lucide-react';
 import { Customer } from '../types';
-import { apiFetch, fmtSar, fmtYer, openWhatsAppDirect } from '../api';
+import { apiFetch, fmtSar, fmtYer, openWhatsAppDirect, copyTextSafe } from '../api';
+import { invalidateStoreQueries } from '../queryClient';
+import PageRefreshBar from './PageRefreshBar';
+import { useToast } from './ToastProvider';
 
 interface Props {
   onGlobalRefresh: () => void;
 }
 
 export default function SheinPricerView({ onGlobalRefresh }: Props) {
+  const { notify } = useToast();
   const [urlOrSku, setUrlOrSku] = useState('');
   const [manualRedPrice, setManualRedPrice] = useState('');
   const [currency, setCurrency] = useState<'SAR' | 'USD'>('SAR');
@@ -29,24 +34,37 @@ export default function SheinPricerView({ onGlobalRefresh }: Props) {
   const [sku, setSku] = useState('');
   const [imageUrl, setImageUrl] = useState('');
   const [loading, setLoading] = useState(false);
+  const [addingBusy, setAddingBusy] = useState(false);
   const [aiImageLoading, setAiImageLoading] = useState(false);
   const [aiInsight, setAiInsight] = useState<any>(null);
   const [result, setResult] = useState<any>(null);
-  const [customers, setCustomers] = useState<Customer[]>([]);
   const [selectedCustomerId, setSelectedCustomerId] = useState('');
   const [copied, setCopied] = useState(false);
-  const [savedNotice, setSavedNotice] = useState('');
+
+  const customersQuery = useQuery<Customer[]>({
+    queryKey: ['customers'],
+    queryFn: () => apiFetch<Customer[]>('/api/customers'),
+    refetchInterval: 15000,
+  });
+
+  const customers = customersQuery.data ?? [];
 
   useEffect(() => {
-    apiFetch<Customer[]>('/api/customers').then((list) => {
-      setCustomers(list);
-      if (list.length > 0) setSelectedCustomerId(String(list[0].id));
-    });
-  }, []);
+    if (!selectedCustomerId && customers.length > 0) {
+      setSelectedCustomerId(String(customers[0].id));
+    }
+  }, [customers, selectedCustomerId]);
 
-  async function runLookup(overrides?: { redPrice?: number; skuVal?: string; urlVal?: string; titleVal?: string; queryVal?: string; curr?: 'SAR' | 'USD'; qty?: number }) {
+  async function runLookup(overrides?: {
+    redPrice?: number;
+    skuVal?: string;
+    urlVal?: string;
+    titleVal?: string;
+    queryVal?: string;
+    curr?: 'SAR' | 'USD';
+    qty?: number;
+  }) {
     setLoading(true);
-    setSavedNotice('');
     try {
       const targetInput = overrides?.urlVal ?? urlOrSku.trim();
       const isUrl = /^https?:\/\//i.test(targetInput);
@@ -72,6 +90,8 @@ export default function SheinPricerView({ onGlobalRefresh }: Props) {
       if (res.info?.redPrice > 0 && !manualRedPrice) {
         setManualRedPrice(String(res.info.redPrice));
       }
+    } catch (err: any) {
+      notify('error', err?.message || 'تعذر فحص السعر');
     } finally {
       setLoading(false);
     }
@@ -88,7 +108,6 @@ export default function SheinPricerView({ onGlobalRefresh }: Props) {
     if (!file) return;
     setAiImageLoading(true);
     setAiInsight(null);
-    setSavedNotice('');
     try {
       const previewUrl = await new Promise<string>((resolve) => {
         const reader = new FileReader();
@@ -124,70 +143,88 @@ export default function SheinPricerView({ onGlobalRefresh }: Props) {
           qty: Number(res.quantity || quantity || 1),
         });
       }
+    } catch (err: any) {
+      notify('error', err?.message || 'تعذر تحليل الصورة');
     } finally {
       setAiImageLoading(false);
     }
   }
 
   async function addToCustomerCart(andSendQuote = false) {
-    if (!selectedCustomerId || !result?.pricing) return;
-    const fd = new FormData();
-    fd.append('customer_id', selectedCustomerId);
-    fd.append('source_type', 'shein');
-    fd.append('supplier_name', 'SHEIN');
-    fd.append('title', title || result.info?.title || `منتج شي إن ${sku}`);
-    fd.append('sku', sku || result.info?.sku || '');
-    fd.append('product_url', /^https?:\/\//i.test(urlOrSku.trim()) ? urlOrSku.trim() : result.info?.url || aiInsight?.sheinSearchUrl || '');
-    fd.append('image_url', imageUrl || result.info?.imageUrl || '');
-    fd.append('size', size);
-    fd.append('color', color);
-    fd.append('quantity', quantity);
-    fd.append('red_price_sar', String(result.pricing.red_price_sar));
-    fd.append('original_price_sar', String(result.pricing.original_price_sar));
-    fd.append('status', andSendQuote ? 'quoted' : 'confirmed');
+    if (!selectedCustomerId || !result?.pricing || addingBusy) return;
+    setAddingBusy(true);
+    try {
+      const fd = new FormData();
+      fd.append('customer_id', selectedCustomerId);
+      fd.append('source_type', 'shein');
+      fd.append('supplier_name', 'SHEIN');
+      fd.append('title', title || result.info?.title || `منتج شي إن ${sku}`);
+      fd.append('sku', sku || result.info?.sku || '');
+      fd.append(
+        'product_url',
+        /^https?:\/\//i.test(urlOrSku.trim()) ? urlOrSku.trim() : result.info?.url || aiInsight?.sheinSearchUrl || ''
+      );
+      fd.append('image_url', imageUrl || result.info?.imageUrl || '');
+      fd.append('size', size);
+      fd.append('color', color);
+      fd.append('quantity', quantity);
+      fd.append('red_price_sar', String(result.pricing.red_price_sar));
+      fd.append('original_price_sar', String(result.pricing.original_price_sar));
+      fd.append('status', andSendQuote ? 'quoted' : 'confirmed');
 
-    await apiFetch('/api/order-items', { method: 'POST', body: fd });
+      await apiFetch('/api/order-items', { method: 'POST', body: fd });
 
-    if (andSendQuote && result.suggestedReply) {
-      const sendRes = await apiFetch(`/api/chats/${selectedCustomerId}/send`, {
-        method: 'POST',
-        body: JSON.stringify({ body: result.suggestedReply }),
-      });
-      if (sendRes?.delivery?.delivered) {
-        setSavedNotice('تم إرسال التسعير لواتساب الزبونة مباشرة ✓');
+      if (andSendQuote && result.suggestedReply) {
+        const sendRes = await apiFetch(`/api/chats/${selectedCustomerId}/send`, {
+          method: 'POST',
+          body: JSON.stringify({ body: result.suggestedReply }),
+        });
+        if (sendRes?.delivery?.delivered) {
+          notify('success', 'تم إرسال التسعير لواتساب الزبونة مباشرة ✓');
+        } else {
+          const cust = customers.find((c) => String(c.id) === selectedCustomerId);
+          if (cust?.phone) openWhatsAppDirect(cust.phone, result.suggestedReply);
+          notify('warn', 'واتساب غير متصل حالياً — تم فتح رسالة التسعير الجاهزة للإرسال اليدوي ✓');
+        }
       } else {
-        const cust = customers.find((c) => String(c.id) === selectedCustomerId);
-        if (cust) openWhatsAppDirect(cust.phone, result.suggestedReply);
-        setSavedNotice('تم فتح واتساب بالرسالة الجاهزة للإرسال فوراً ✓');
+        notify('success', 'تمت إضافة القطعة إلى سلة الزبونة ودفعة شي إن بنجاح ✓');
       }
-    } else {
-      setSavedNotice('تمت إضافة القطعة إلى سلة الزبونة ودفعة شي إن بنجاح ✓');
+      invalidateStoreQueries();
+      onGlobalRefresh();
+    } catch (err: any) {
+      notify('error', err?.message || 'تعذر حفظ القطعة في السلة');
+    } finally {
+      setAddingBusy(false);
     }
-    onGlobalRefresh();
   }
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-xl font-extrabold text-slate-900">محرك تسعير شي إن — «السعر الأحمر»</h1>
-        <p className="text-xs text-slate-500">
-          الصقي رابط المنتج أو كود SKU أو ارفعي صورة/لقطة شاشة من شي إن لتحليلها تلقائياً وحساب السعر النهائي بالريال السعودي واليمني
-        </p>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-extrabold text-slate-900">محرك تسعير شي إن — «السعر الأحمر»</h1>
+          <p className="text-xs text-slate-500">
+            الصقي رابط المنتج أو كود SKU أو ارفعي صورة من شي إن لتحليلها وحساب السعر النهائي بالريال السعودي واليمني
+          </p>
+        </div>
+        <PageRefreshBar
+          updatedAt={customersQuery.dataUpdatedAt}
+          isFetching={customersQuery.isFetching}
+          onRefresh={() => customersQuery.refetch()}
+        />
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        {/* Form Card */}
         <div className="lg:col-span-7 bg-white rounded-2xl border border-slate-200 shadow-sm p-6">
-          {/* Smart Image / Screenshot Analyzer */}
           <div className="mb-4 p-3.5 rounded-2xl bg-gradient-to-r from-indigo-50 via-purple-50 to-rose-50 border border-indigo-200/80 space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <div className="text-xs font-extrabold text-indigo-950 flex items-center gap-1.5">
                   <Sparkles className="w-4 h-4 text-indigo-600" />
-                  تحليل صورة أو لقطة شاشة بالذكاء الاصطناعي
+                  قراءة صورة أو لقطة شاشة بالذكاء الاصطناعي
                 </div>
                 <div className="text-[11px] text-slate-600">
-                  يستخرج الاسم، الكود، السعر الأحمر إن ظهر، ويقترح رابط البحث في شي إن والكتالوج فوراً
+                  يستخرج الاسم والكود والسعر الأحمر إن ظهر، ويقترح رابط البحث في شي إن والكتالوج فوراً
                 </div>
               </div>
               <label className="inline-flex items-center gap-1.5 bg-indigo-600 hover:bg-indigo-700 text-white px-3.5 py-2 rounded-xl text-xs font-bold cursor-pointer shrink-0 shadow-sm">
@@ -209,10 +246,9 @@ export default function SheinPricerView({ onGlobalRefresh }: Props) {
                   <div className="text-[11px] text-slate-600">{aiInsight.visualDescriptionAr}</div>
                 )}
                 {aiInsight.matchedCatalog && (
-                  <div className="p-2 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-900 flex flex-wrap items-center justify-between gap-2">
-                    <span>
-                      ✅ مطابق في كتالوج التجار: <strong>{aiInsight.matchedCatalog.title}</strong> — البيع: {fmtSar(aiInsight.matchedCatalog.sell_sar)} ({fmtYer(aiInsight.matchedCatalog.sell_yer)})
-                    </span>
+                  <div className="p-2 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-900">
+                    ✅ مطابق في كتالوج التجار: <strong>{aiInsight.matchedCatalog.title}</strong> — البيع:{' '}
+                    {fmtSar(aiInsight.matchedCatalog.sell_sar)} ({fmtYer(aiInsight.matchedCatalog.sell_yer)})
                   </div>
                 )}
                 <div className="flex flex-wrap items-center gap-2 pt-0.5">
@@ -375,7 +411,7 @@ export default function SheinPricerView({ onGlobalRefresh }: Props) {
                   <strong className="text-emerald-700">+{fmtSar(result.pricing.commission_sar)}</strong>
                 </div>
                 <div className="flex justify-between">
-                  <span className="text-slate-600">الشحن المضاف للقطعة:</span>
+                  <span className="text-slate-600">الشحن المضاف للقطعة (منفصل):</span>
                   <strong>+{fmtSar(result.pricing.shipping_sar)}</strong>
                 </div>
                 <div className="border-t border-rose-200 pt-2.5 flex justify-between items-center">
@@ -390,7 +426,6 @@ export default function SheinPricerView({ onGlobalRefresh }: Props) {
                 </div>
               </div>
 
-              {/* Assign to customer */}
               <div className="space-y-2.5 pt-2 border-t border-slate-100">
                 <label className="block text-xs font-bold text-slate-600">اختاري الزبونة:</label>
                 {customers.length === 0 ? (
@@ -405,7 +440,7 @@ export default function SheinPricerView({ onGlobalRefresh }: Props) {
                   >
                     {customers.map((c) => (
                       <option key={c.id} value={c.id}>
-                        كيس #{c.bag_number} — {c.name} ({c.phone})
+                        كيس #{c.bag_number} — {c.name} ({c.phone || 'بدون رقم'})
                       </option>
                     ))}
                   </select>
@@ -413,15 +448,17 @@ export default function SheinPricerView({ onGlobalRefresh }: Props) {
 
                 <div className="grid grid-cols-2 gap-2">
                   <button
+                    disabled={addingBusy || !selectedCustomerId}
                     onClick={() => addToCustomerCart(false)}
-                    className="flex items-center justify-center gap-1.5 bg-rose-600 hover:bg-rose-700 text-white py-2.5 rounded-xl text-xs font-bold cursor-pointer"
+                    className="flex items-center justify-center gap-1.5 bg-rose-600 hover:bg-rose-700 text-white py-2.5 rounded-xl text-xs font-bold cursor-pointer disabled:opacity-50"
                   >
                     <ShoppingCart className="w-4 h-4" />
-                    إضافة مؤكدة للسلة
+                    {addingBusy ? 'جاري الحفظ...' : 'إضافة مؤكدة للسلة'}
                   </button>
                   <button
+                    disabled={addingBusy || !selectedCustomerId}
                     onClick={() => addToCustomerCart(true)}
-                    className="flex items-center justify-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white py-2.5 rounded-xl text-xs font-bold cursor-pointer"
+                    className="flex items-center justify-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white py-2.5 rounded-xl text-xs font-bold cursor-pointer disabled:opacity-50"
                   >
                     <Send className="w-4 h-4" />
                     إرسال السعر بالواتساب
@@ -429,8 +466,9 @@ export default function SheinPricerView({ onGlobalRefresh }: Props) {
                 </div>
 
                 <button
-                  onClick={() => {
-                    navigator.clipboard.writeText(result.suggestedReply || '');
+                  type="button"
+                  onClick={async () => {
+                    await copyTextSafe(result.suggestedReply || '');
                     setCopied(true);
                     setTimeout(() => setCopied(false), 1800);
                   }}
@@ -439,12 +477,6 @@ export default function SheinPricerView({ onGlobalRefresh }: Props) {
                   {copied ? <Check className="w-4 h-4 text-emerald-600" /> : <Copy className="w-4 h-4" />}
                   {copied ? 'تم نسخ رسالة التسعير ✓' : 'نسخ نص الرد للزبونة'}
                 </button>
-
-                {savedNotice && (
-                  <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-bold text-center">
-                    {savedNotice}
-                  </div>
-                )}
               </div>
             </div>
           )}
