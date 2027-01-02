@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import {
   LayoutDashboard,
   MessageSquare,
@@ -22,6 +23,7 @@ import { DashboardData } from './types';
 import { apiFetch, isPureLocalRuntime } from './api';
 import { isNativeAndroid, startNativeIncomingBridge } from './nativeWhatsApp';
 import { ingestIncomingPhoneMessage, runDailyAutoBackup } from './demoStore';
+import { invalidateStoreQueries, queryClient } from './queryClient';
 import DashboardView from './components/DashboardView';
 import ChatsView from './components/ChatsView';
 import CustomersView from './components/CustomersView';
@@ -46,7 +48,6 @@ const NAV_ITEMS = [
 
 export default function App() {
   const [tab, setTab] = useState('dashboard');
-  const [dashboard, setDashboard] = useState<DashboardData | null>(null);
   const [mobileMenu, setMobileMenu] = useState(false);
   const [installPrompt, setInstallPrompt] = useState<any>(null);
   const [showDownloadModal, setShowDownloadModal] = useState(false);
@@ -59,6 +60,28 @@ export default function App() {
     (window.matchMedia('(display-mode: standalone)').matches ||
       Boolean((window as any).Capacitor?.isNativePlatform?.()) ||
       /Electron/i.test(navigator.userAgent));
+
+  const dashboardQuery = useQuery<DashboardData>({
+    queryKey: ['dashboard'],
+    queryFn: () => apiFetch<DashboardData>('/api/dashboard'),
+    refetchInterval: 8000,
+  });
+
+  const dashboard = dashboardQuery.data ?? null;
+
+  useEffect(() => {
+    if (dashboard && !welcomeChecked) {
+      setWelcomeChecked(true);
+      try {
+        const alreadyDone = localStorage.getItem(WELCOME_DONE_KEY) === '1';
+        if (!alreadyDone && dashboard.stats.customersCount === 0 && (dashboard.stats.totalPieces || 0) === 0) {
+          setShowWelcomeModal(true);
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }, [dashboard, welcomeChecked]);
 
   useEffect(() => {
     const handler = (e: Event) => {
@@ -78,8 +101,36 @@ export default function App() {
         setServerOfflineMsg('');
       }
     };
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        queryClient.invalidateQueries({ queryKey: ['dashboard'] });
+        queryClient.invalidateQueries({ queryKey: ['chats'] });
+        queryClient.invalidateQueries({ queryKey: ['whatsapp-status'] });
+      }
+    };
     window.addEventListener('mss:server-connection', onConn);
-    return () => window.removeEventListener('mss:server-connection', onConn);
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      window.removeEventListener('mss:server-connection', onConn);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (isPureLocalRuntime()) {
+      runDailyAutoBackup().catch(() => {});
+    }
+    const stopNative = isNativeAndroid()
+      ? startNativeIncomingBridge(async (msg) => {
+          const added = await ingestIncomingPhoneMessage(msg);
+          if (added) {
+            invalidateStoreQueries();
+          }
+        })
+      : () => {};
+    return () => {
+      stopNative();
+    };
   }, []);
 
   async function handlePwaInstall() {
@@ -89,52 +140,15 @@ export default function App() {
     setInstallPrompt(null);
   }
 
-  async function refreshDashboard() {
-    try {
-      const data = await apiFetch<DashboardData>('/api/dashboard');
-      setDashboard(data);
-      setServerOfflineMsg('');
-
-      if (!welcomeChecked) {
-        setWelcomeChecked(true);
-        try {
-          const alreadyDone = localStorage.getItem(WELCOME_DONE_KEY) === '1';
-          if (!alreadyDone && data.stats.customersCount === 0 && (data.stats.totalPieces || 0) === 0) {
-            setShowWelcomeModal(true);
-          }
-        } catch {
-          // ignore
-        }
-      }
-    } catch (err: any) {
-      if (!isPureLocalRuntime()) {
-        setServerOfflineMsg(err?.message || 'انقطع الاتصال بالخادم — لم يتم فقدان أي بيانات');
-      }
-    }
+  function refreshGlobal() {
+    invalidateStoreQueries();
+    dashboardQuery.refetch();
   }
-
-  useEffect(() => {
-    refreshDashboard();
-    if (isPureLocalRuntime()) {
-      runDailyAutoBackup().catch(() => {});
-    }
-    const interval = setInterval(refreshDashboard, 8000);
-    const stopNative = isNativeAndroid()
-      ? startNativeIncomingBridge(async (msg) => {
-          const added = await ingestIncomingPhoneMessage(msg);
-          if (added) refreshDashboard();
-        })
-      : () => {};
-    return () => {
-      clearInterval(interval);
-      stopNative();
-    };
-  }, []);
 
   function navigate(nextTab: string) {
     setTab(nextTab);
     setMobileMenu(false);
-    refreshDashboard();
+    dashboardQuery.refetch();
   }
 
   const pendingDrafts = dashboard?.stats.pendingDrafts || 0;
@@ -256,19 +270,20 @@ export default function App() {
                 className="flex items-center gap-1.5 bg-slate-900 hover:bg-slate-800 text-white px-3 py-1.5 rounded-xl text-xs font-bold cursor-pointer"
               >
                 <Download className="w-3.5 h-3.5" />
-                <span>تحميل التطبيق</span>
+                <span>تحميل</span>
               </button>
             )}
             <button
               onClick={() => setMobileMenu(!mobileMenu)}
               className="p-2 rounded-xl bg-slate-100 text-slate-700 cursor-pointer"
+              aria-label="القائمة"
             >
               {mobileMenu ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
             </button>
           </div>
         </header>
 
-        {/* P1-D8: Explicit Server Disconnection Banner (never switches silently to empty local store!) */}
+        {/* Server Disconnection Banner */}
         {serverOfflineMsg && (
           <div className="bg-red-600 text-white px-4 py-2.5 text-xs font-bold flex flex-wrap items-center justify-between gap-2 no-print">
             <div className="flex items-center gap-2">
@@ -277,7 +292,7 @@ export default function App() {
             </div>
             <button
               type="button"
-              onClick={() => refreshDashboard()}
+              onClick={() => refreshGlobal()}
               className="inline-flex items-center gap-1 bg-white text-red-700 hover:bg-red-50 px-3 py-1 rounded-lg font-extrabold cursor-pointer"
             >
               <RefreshCw className="w-3.5 h-3.5" />
@@ -311,20 +326,22 @@ export default function App() {
           {tab === 'dashboard' && (
             <DashboardView
               data={dashboard}
-              onRefresh={refreshDashboard}
+              updatedAt={dashboardQuery.dataUpdatedAt}
+              isFetching={dashboardQuery.isFetching}
+              onRefresh={refreshGlobal}
               onNavigate={navigate}
               onOpenDownload={!isInstalledApp ? () => setShowDownloadModal(true) : undefined}
             />
           )}
-          {tab === 'chats' && <ChatsView onGlobalRefresh={refreshDashboard} />}
-          {tab === 'customers' && <CustomersView onGlobalRefresh={refreshDashboard} />}
-          {tab === 'shein' && <SheinPricerView onGlobalRefresh={refreshDashboard} />}
-          {tab === 'catalog' && <CatalogView onGlobalRefresh={refreshDashboard} />}
-          {tab === 'batches' && <BatchesView onGlobalRefresh={refreshDashboard} />}
-          {tab === 'sorter' && <SorterView onGlobalRefresh={refreshDashboard} />}
+          {tab === 'chats' && <ChatsView onGlobalRefresh={refreshGlobal} />}
+          {tab === 'customers' && <CustomersView onGlobalRefresh={refreshGlobal} />}
+          {tab === 'shein' && <SheinPricerView onGlobalRefresh={refreshGlobal} />}
+          {tab === 'catalog' && <CatalogView onGlobalRefresh={refreshGlobal} />}
+          {tab === 'batches' && <BatchesView onGlobalRefresh={refreshGlobal} />}
+          {tab === 'sorter' && <SorterView onGlobalRefresh={refreshGlobal} />}
           {tab === 'settings' && (
             <SettingsView
-              onGlobalRefresh={refreshDashboard}
+              onGlobalRefresh={refreshGlobal}
               onOpenMigrationWizard={() => setShowWelcomeModal(true)}
             />
           )}
@@ -335,10 +352,10 @@ export default function App() {
       <nav className="lg:hidden fixed bottom-0 inset-x-0 bg-white/95 backdrop-blur border-t border-slate-200 z-40 px-1 py-1.5 grid grid-cols-6 gap-0.5 no-print">
         {[
           { id: 'dashboard', label: 'الرئيسية', icon: LayoutDashboard },
-          { id: 'chats', label: 'المحادثات', icon: MessageSquare },
+          { id: 'chats', label: 'المحادثات', icon: MessageSquare, badge: pendingDrafts },
           { id: 'customers', label: 'الزبونات', icon: Users },
           { id: 'shein', label: 'شي إن', icon: Calculator },
-          { id: 'sorter', label: 'الفرز', icon: ScanLine },
+          { id: 'sorter', label: 'الفرز', icon: ScanLine, badge: awaitingSort },
           { id: 'settings', label: 'الإعدادات', icon: Settings },
         ].map((item) => {
           const Icon = item.icon;
@@ -347,12 +364,17 @@ export default function App() {
             <button
               key={item.id}
               onClick={() => navigate(item.id)}
-              className={`flex flex-col items-center justify-center py-1.5 rounded-xl text-[10px] font-bold transition cursor-pointer ${
+              className={`relative flex flex-col items-center justify-center py-1.5 rounded-xl text-[10px] font-bold transition cursor-pointer ${
                 active ? 'text-rose-600 bg-rose-50' : 'text-slate-500'
               }`}
             >
               <Icon className="w-4 h-4 mb-0.5" />
               <span>{item.label}</span>
+              {item.badge && item.badge > 0 ? (
+                <span className="absolute top-0.5 left-1.5 min-w-4 h-4 px-1 rounded-full bg-rose-600 text-white text-[9px] font-extrabold flex items-center justify-center">
+                  {item.badge}
+                </span>
+              ) : null}
             </button>
           );
         })}
@@ -369,7 +391,7 @@ export default function App() {
         open={showWelcomeModal}
         dashboard={dashboard}
         onClose={() => setShowWelcomeModal(false)}
-        onCompleted={refreshDashboard}
+        onCompleted={refreshGlobal}
       />
     </div>
   );

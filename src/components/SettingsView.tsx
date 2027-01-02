@@ -1,11 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import {
   QrCode,
   Wifi,
   WifiOff,
   Save,
   Trash2,
-  CheckCircle2,
   RefreshCw,
   Smartphone,
   Copy,
@@ -19,6 +19,7 @@ import {
   BatteryCharging,
   ShieldCheck,
   ArrowRightLeft,
+  X,
 } from 'lucide-react';
 import { AutoBackupEntry, SettingsMap, WhatsAppStatus } from '../types';
 import { apiFetch, getServerUrl, setServerUrl, isStaticPreviewMode, copyTextSafe, fmtSar, fmtYer } from '../api';
@@ -29,6 +30,10 @@ import {
   requestNativeIgnoreBatteryOptimization,
 } from '../nativeWhatsApp';
 import { shareOrDownloadFile } from '../storage/phoneSqlite';
+import { invalidateStoreQueries, queryClient } from '../queryClient';
+import { formatLocalDateTimeDisplay } from '../utils/dateTime';
+import PageRefreshBar from './PageRefreshBar';
+import { useToast } from './ToastProvider';
 
 interface Props {
   onGlobalRefresh: () => void;
@@ -36,13 +41,16 @@ interface Props {
 }
 
 export default function SettingsView({ onGlobalRefresh, onOpenMigrationWizard }: Props) {
+  const { notify } = useToast();
   const [settings, setSettings] = useState<SettingsMap | null>(null);
   const [isDirty, setIsDirty] = useState(false);
-  const [wa, setWa] = useState<WhatsAppStatus | null>(null);
+  const isDirtyRef = useRef(false);
+  isDirtyRef.current = isDirty;
+
   const [saving, setSaving] = useState(false);
-  const [savedMsg, setSavedMsg] = useState('');
   const [waBusy, setWaBusy] = useState(false);
   const [waErr, setWaErr] = useState('');
+  const [resetBusy, setResetBusy] = useState(false);
 
   const onAndroid = isNativeAndroid();
   const [batteryExempt, setBatteryExempt] = useState<boolean>(true);
@@ -53,76 +61,84 @@ export default function SettingsView({ onGlobalRefresh, onOpenMigrationWizard }:
   const [copiedLan, setCopiedLan] = useState(false);
 
   const [serverInput, setServerInput] = useState(getServerUrl());
-  const [serverMsg, setServerMsg] = useState('');
   const [showServerConfig, setShowServerConfig] = useState(Boolean(getServerUrl()));
+  const [serverBusy, setServerBusy] = useState(false);
 
   // Backup & Restore state
   const backupFileRef = useRef<HTMLInputElement | null>(null);
   const [backupBusy, setBackupBusy] = useState(false);
-  const [backupMsg, setBackupMsg] = useState('');
-  const [backupErr, setBackupErr] = useState('');
   const [restorePayload, setRestorePayload] = useState<any>(null);
   const [restorePreview, setRestorePreview] = useState<any>(null);
   const [restoreMode, setRestoreMode] = useState<'merge' | 'replace'>('merge');
   const [restoreSettings, setRestoreSettings] = useState(true);
-  const [autoBackups, setAutoBackups] = useState<AutoBackupEntry[]>([]);
   const [lastExternalExportAt, setLastExternalExportAt] = useState('');
 
-  async function loadAll(preserveDirtyForm = false) {
-    const [s, w, ab] = await Promise.all([
-      apiFetch<SettingsMap>('/api/settings'),
-      apiFetch<WhatsAppStatus>('/api/whatsapp/status'),
+  // P2-1 & P2-4: Settings query synced into local form ONLY when user has no unsaved edits
+  const settingsQuery = useQuery({
+    queryKey: ['settings'],
+    queryFn: () => apiFetch<SettingsMap>('/api/settings'),
+    staleTime: 10000,
+  });
+
+  // P2-3: Continuous WhatsApp status query (always updates, faster while connecting/pairing)
+  const waQuery = useQuery({
+    queryKey: ['whatsapp-status'],
+    queryFn: () => apiFetch<WhatsAppStatus>('/api/whatsapp/status'),
+    refetchInterval: (q) => {
+      const st = q.state.data?.status;
+      return st && ['connecting', 'reconnecting', 'qr_ready', 'pairing_code_ready'].includes(st) ? 2500 : 5000;
+    },
+  });
+
+  const autoBackupsQuery = useQuery({
+    queryKey: ['backup-auto-list'],
+    queryFn: () =>
       apiFetch<{ backups?: AutoBackupEntry[]; lastExternalExportAt?: string }>('/api/backup/auto-list').catch(() => ({
         backups: [],
         lastExternalExportAt: '',
       })),
-    ]);
-    if (!preserveDirtyForm || !isDirty) {
-      setSettings(s);
+    staleTime: 20000,
+  });
+
+  const wa = waQuery.data || null;
+  const autoBackups = autoBackupsQuery.data?.backups || [];
+
+  useEffect(() => {
+    if (settingsQuery.data && !isDirtyRef.current) {
+      setSettings(settingsQuery.data);
     }
-    setWa(w);
-    if (w.status === 'connected') {
+  }, [settingsQuery.data]);
+
+  useEffect(() => {
+    if (autoBackupsQuery.data?.lastExternalExportAt) {
+      setLastExternalExportAt(autoBackupsQuery.data.lastExternalExportAt);
+    }
+  }, [autoBackupsQuery.data?.lastExternalExportAt]);
+
+  // P2-5: Auto-clear transient WhatsApp error as soon as connection succeeds!
+  const prevWaStatusRef = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!wa) return;
+    if (wa.status === 'connected') {
       setWaErr('');
-    }
-    setAutoBackups(ab?.backups || []);
-    if (ab?.lastExternalExportAt) setLastExternalExportAt(ab.lastExternalExportAt);
-
-    if (onAndroid) {
-      checkNativeBatteryOptimization().then(setBatteryExempt).catch(() => {});
-    }
-  }
-
-  useEffect(() => {
-    loadAll(false);
-    const onFocus = () => {
-      loadAll(true).catch(() => {});
-    };
-    window.addEventListener('focus', onFocus);
-    document.addEventListener('visibilitychange', onFocus);
-    return () => {
-      window.removeEventListener('focus', onFocus);
-      document.removeEventListener('visibilitychange', onFocus);
-    };
-  }, [isDirty]);
-
-  // Continuous status polling so connection drops/recovery always reflect live
-  useEffect(() => {
-    const pollMs =
-      wa && ['connecting', 'reconnecting', 'qr_ready', 'pairing_code_ready'].includes(wa.status) ? 2500 : 6000;
-    const t = setInterval(async () => {
-      try {
-        const w = await apiFetch<WhatsAppStatus>('/api/whatsapp/status');
-        setWa(w);
-        if (w.status === 'connected') {
-          setWaErr('');
-          onGlobalRefresh();
-        }
-      } catch {
-        // ignore transient poll error
+      if (prevWaStatusRef.current && prevWaStatusRef.current !== 'connected') {
+        notify('success', 'تم اتصال واتساب الأعمال بنجاح ✓');
+        invalidateStoreQueries();
+        onGlobalRefresh();
       }
-    }, pollMs);
-    return () => clearInterval(t);
+    }
+    prevWaStatusRef.current = wa.status;
   }, [wa?.status]);
+
+  useEffect(() => {
+    if (!onAndroid) return;
+    const refreshBattery = () => {
+      checkNativeBatteryOptimization().then(setBatteryExempt).catch(() => {});
+    };
+    refreshBattery();
+    window.addEventListener('focus', refreshBattery);
+    return () => window.removeEventListener('focus', refreshBattery);
+  }, [onAndroid]);
 
   function updateField<K extends keyof SettingsMap>(key: K, value: SettingsMap[K]) {
     if (!settings) return;
@@ -130,11 +146,20 @@ export default function SettingsView({ onGlobalRefresh, onOpenMigrationWizard }:
     setSettings({ ...settings, [key]: value });
   }
 
+  function handleManualRefresh() {
+    waQuery.refetch();
+    autoBackupsQuery.refetch();
+    if (!isDirtyRef.current) {
+      settingsQuery.refetch();
+    } else {
+      notify('info', 'تم تحديث حالة الاتصال مع الحفاظ على تعديلاتك غير المحفوظة');
+    }
+  }
+
   async function handleSave(e: React.FormEvent) {
     e.preventDefault();
-    if (!settings) return;
+    if (!settings || saving) return;
     setSaving(true);
-    setSavedMsg('');
     try {
       const updated = await apiFetch<SettingsMap>('/api/settings', {
         method: 'PUT',
@@ -142,9 +167,12 @@ export default function SettingsView({ onGlobalRefresh, onOpenMigrationWizard }:
       });
       setSettings(updated);
       setIsDirty(false);
-      setSavedMsg('تم حفظ الإعدادات بنجاح ✓');
+      queryClient.setQueryData(['settings'], updated);
+      notify('success', 'تم حفظ الإعدادات بنجاح ✓');
+      invalidateStoreQueries();
       onGlobalRefresh();
-      setTimeout(() => setSavedMsg(''), 3500);
+    } catch (err: any) {
+      notify('error', err?.message || 'تعذر حفظ الإعدادات');
     } finally {
       setSaving(false);
     }
@@ -152,6 +180,7 @@ export default function SettingsView({ onGlobalRefresh, onOpenMigrationWizard }:
 
   // P1-A5: Primary reconnect action preserving existing saved WhatsApp session!
   async function handleWaReconnect() {
+    if (waBusy) return;
     setWaErr('');
     setWaBusy(true);
     try {
@@ -159,10 +188,13 @@ export default function SettingsView({ onGlobalRefresh, onOpenMigrationWizard }:
         method: 'POST',
         body: '{}',
       });
-      setWa(w);
+      queryClient.setQueryData(['whatsapp-status'], w);
+      notify('info', 'جاري إعادة الاتصال بالجلسة المحفوظة...');
       onGlobalRefresh();
     } catch (err: any) {
-      setWaErr(err.message || 'تعذر إعادة الاتصال بالجلسة المحفوظة');
+      const msg = err.message || 'تعذر إعادة الاتصال بالجلسة المحفوظة';
+      setWaErr(msg);
+      notify('error', msg);
     } finally {
       setWaBusy(false);
     }
@@ -170,10 +202,13 @@ export default function SettingsView({ onGlobalRefresh, onOpenMigrationWizard }:
 
   async function handleRequestPairingCode(e: React.FormEvent, forceReplace = false) {
     e.preventDefault();
+    if (waBusy) return;
     setWaErr('');
     const digits = pairingPhone.replace(/\D+/g, '');
     if (digits.length < 9) {
-      setWaErr('يرجى إدخال رقم واتساب الأعمال كاملاً مع رمز الدولة بدون علامة + (مثلاً: 967771234567)');
+      const msg = 'يرجى إدخال رقم واتساب الأعمال كاملاً مع رمز الدولة بدون علامة + (مثلاً: 967771234567)';
+      setWaErr(msg);
+      notify('warn', msg);
       return;
     }
     let replaceSession = forceReplace;
@@ -190,19 +225,23 @@ export default function SettingsView({ onGlobalRefresh, onOpenMigrationWizard }:
         method: 'POST',
         body: JSON.stringify({ phone: digits, replaceSession }),
       });
-      setWa(w);
+      queryClient.setQueryData(['whatsapp-status'], w);
       if (isStaticPreviewMode && !onAndroid && !getServerUrl()) {
         setShowServerConfig(true);
       }
+      notify('success', 'تم إصدار كود الربط بنجاح ✓');
       onGlobalRefresh();
     } catch (err: any) {
-      setWaErr(err.message || 'تعذر إصدار كود الربط');
+      const msg = err.message || 'تعذر إصدار كود الربط';
+      setWaErr(msg);
+      notify('error', msg);
     } finally {
       setWaBusy(false);
     }
   }
 
   async function handleWaConnectQr() {
+    if (waBusy) return;
     setWaErr('');
     let replaceSession = false;
     if (wa?.hasSession) {
@@ -216,19 +255,22 @@ export default function SettingsView({ onGlobalRefresh, onOpenMigrationWizard }:
         method: 'POST',
         body: JSON.stringify({ replaceSession }),
       });
-      setWa(w);
+      queryClient.setQueryData(['whatsapp-status'], w);
       if (isStaticPreviewMode && !onAndroid && !getServerUrl()) {
         setShowServerConfig(true);
       }
       onGlobalRefresh();
     } catch (err: any) {
-      setWaErr(err.message || 'تعذر بدء الاتصال');
+      const msg = err.message || 'تعذر بدء الاتصال';
+      setWaErr(msg);
+      notify('error', msg);
     } finally {
       setWaBusy(false);
     }
   }
 
   async function handleWaDisconnect(clearAuth = false) {
+    if (waBusy) return;
     if (
       clearAuth &&
       !confirm('سيتم تسجيل الخروج من جلسة واتساب الحالية وحذف الربط لتغيير الرقم. هل أنتِ متأكدة؟')
@@ -242,8 +284,11 @@ export default function SettingsView({ onGlobalRefresh, onOpenMigrationWizard }:
         method: 'POST',
         body: JSON.stringify({ clearAuth }),
       });
-      setWa(w);
+      queryClient.setQueryData(['whatsapp-status'], w);
+      notify('info', clearAuth ? 'تم حذف الجلسة بنجاح — يمكنك الآن ربط رقم جديد' : 'تم الفصل المؤقت مع حفظ الجلسة');
       onGlobalRefresh();
+    } catch (err: any) {
+      notify('error', err?.message || 'تعذر تنفيذ الفصل');
     } finally {
       setWaBusy(false);
     }
@@ -258,33 +303,44 @@ export default function SettingsView({ onGlobalRefresh, onOpenMigrationWizard }:
 
   async function handleSaveServerUrl(e: React.FormEvent) {
     e.preventDefault();
-    setServerMsg('');
+    if (serverBusy) return;
+    setServerBusy(true);
     setServerUrl(serverInput);
     try {
-      await loadAll(false);
+      await Promise.all([settingsQuery.refetch(), waQuery.refetch()]);
+      invalidateStoreQueries();
       onGlobalRefresh();
-      setServerMsg(
-        serverInput.trim()
-          ? 'تم الاتصال بخادم المتجر بنجاح ✓'
-          : 'تم التبديل للعمل المستقل على الهاتف.'
+      notify(
+        'success',
+        serverInput.trim() ? 'تم الاتصال بخادم المتجر بنجاح ✓' : 'تم التبديل للعمل المستقل على الهاتف.'
       );
     } catch (err: any) {
       setServerUrl('');
-      setServerMsg(err.message || 'تعذر الاتصال بالرابط، تأكد من صحته وتشغيل المتجر عليه.');
+      notify('error', err.message || 'تعذر الاتصال بالرابط، تأكدي من صحته وتشغيل المتجر عليه.');
+    } finally {
+      setServerBusy(false);
     }
   }
 
   async function handleResetStore() {
+    if (resetBusy) return;
     if (!confirm('هل تريد مسح جميع بيانات الزبائن والطلبات والبدء من الصفر؟ يُنصح بتصدير نسخة احتياطية أولاً.')) return;
-    await apiFetch('/api/store/reset', { method: 'POST' });
-    setSavedMsg('تمت إعادة ضبط بيانات المتجر بنجاح ✓');
-    onGlobalRefresh();
+    setResetBusy(true);
+    try {
+      await apiFetch('/api/store/reset', { method: 'POST' });
+      notify('success', 'تمت إعادة ضبط بيانات المتجر بنجاح ✓');
+      invalidateStoreQueries();
+      onGlobalRefresh();
+    } catch (err: any) {
+      notify('error', err?.message || 'تعذر إعادة ضبط بيانات المتجر');
+    } finally {
+      setResetBusy(false);
+    }
   }
 
   async function handleExportBackup() {
+    if (backupBusy) return;
     setBackupBusy(true);
-    setBackupErr('');
-    setBackupMsg('');
     try {
       const backup = await apiFetch<any>('/api/backup/export');
       const dateTag = new Date().toISOString().slice(0, 10);
@@ -300,12 +356,13 @@ export default function SettingsView({ onGlobalRefresh, onOpenMigrationWizard }:
 
       const c = backup?.counts || {};
       setLastExternalExportAt(new Date().toISOString());
-      setBackupMsg(
-        `تم تجهيز وحفظ النسخة الاحتياطية بنجاح ✓ (${c.customers || 0} زبونة/جهة، ${c.messages || 0} رسالة، ${c.order_items || 0} طلب، ${c.mediaFiles || 0} صور). احفظي الملف في مكان خارجي آمن.`
+      notify(
+        'success',
+        `تم تجهيز النسخة الاحتياطية بنجاح ✓ (${c.customers || 0} جهة، ${c.messages || 0} رسالة، ${c.order_items || 0} طلب، ${c.mediaFiles || 0} صور).`
       );
     } catch (err: any) {
       if (err?.name === 'AbortError' || /cancel/i.test(String(err?.message || ''))) return;
-      setBackupErr(err.message || 'تعذر تصدير النسخة الاحتياطية');
+      notify('error', err.message || 'تعذر تصدير النسخة الاحتياطية');
     } finally {
       setBackupBusy(false);
     }
@@ -314,10 +371,8 @@ export default function SettingsView({ onGlobalRefresh, onOpenMigrationWizard }:
   async function handleSelectBackupFile(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     e.target.value = '';
-    if (!file) return;
+    if (!file || backupBusy) return;
     setBackupBusy(true);
-    setBackupErr('');
-    setBackupMsg('');
     setRestorePreview(null);
     setRestorePayload(null);
     try {
@@ -329,15 +384,16 @@ export default function SettingsView({ onGlobalRefresh, onOpenMigrationWizard }:
       });
       setRestorePayload(parsed);
       setRestorePreview(preview);
+      notify('info', 'تم فحص ملف النسخة الاحتياطية — راجعي الملخص قبل تأكيد الاستعادة');
     } catch (err: any) {
-      setBackupErr(err.message || 'ملف النسخة الاحتياطية غير صالح');
+      notify('error', err.message || 'ملف النسخة الاحتياطية غير صالح');
     } finally {
       setBackupBusy(false);
     }
   }
 
   async function handleConfirmRestore() {
-    if (!restorePayload) return;
+    if (!restorePayload || backupBusy) return;
     if (
       restoreMode === 'replace' &&
       !confirm('سيتم أخذ نسخة احتياطية تلقائية من بياناتك الحالية أولاً ثم استبدالها بمحتوى الملف المختار. هل تريدين المتابعة؟')
@@ -345,8 +401,6 @@ export default function SettingsView({ onGlobalRefresh, onOpenMigrationWizard }:
       return;
     }
     setBackupBusy(true);
-    setBackupErr('');
-    setBackupMsg('');
     try {
       const res = await apiFetch<any>('/api/backup/restore', {
         method: 'POST',
@@ -360,13 +414,15 @@ export default function SettingsView({ onGlobalRefresh, onOpenMigrationWizard }:
       setRestorePayload(null);
       setRestorePreview(null);
       setIsDirty(false);
-      setBackupMsg(
-        `تمت الاستعادة بنجاح (${restoreMode === 'merge' ? 'دمج آمن' : 'استبدال كامل'}) ✓ — تم حفظ نسخة أمان من الوضع السابق تلقائياً، واستعادة ${st.customers || 0} جهة اتصال، ${st.order_items || 0} طلب، ${st.messages || 0} رسالة.`
+      notify(
+        'success',
+        `تمت الاستعادة بنجاح (${restoreMode === 'merge' ? 'دمج آمن' : 'استبدال كامل'}) ✓ — ${st.customers || 0} جهة، ${st.order_items || 0} طلب، ${st.messages || 0} رسالة.`
       );
-      await loadAll(false);
+      await Promise.all([settingsQuery.refetch(), autoBackupsQuery.refetch()]);
+      invalidateStoreQueries();
       onGlobalRefresh();
     } catch (err: any) {
-      setBackupErr(err.message || 'فشل استعادة النسخة الاحتياطية');
+      notify('error', err.message || 'فشل استعادة النسخة الاحتياطية');
     } finally {
       setBackupBusy(false);
     }
@@ -410,16 +466,23 @@ export default function SettingsView({ onGlobalRefresh, onOpenMigrationWizard }:
           </p>
         </div>
 
-        {onOpenMigrationWizard && (
-          <button
-            type="button"
-            onClick={onOpenMigrationWizard}
-            className="inline-flex items-center gap-1.5 bg-teal-50 hover:bg-teal-100 text-teal-900 border border-teal-200 px-3.5 py-2 rounded-xl text-xs font-extrabold cursor-pointer"
-          >
-            <ArrowRightLeft className="w-4 h-4 text-teal-700" />
-            نقل البيانات من النسخة القديمة
-          </button>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          <PageRefreshBar
+            updatedAt={Math.max(settingsQuery.dataUpdatedAt || 0, waQuery.dataUpdatedAt || 0)}
+            isFetching={settingsQuery.isFetching || waQuery.isFetching}
+            onRefresh={handleManualRefresh}
+          />
+          {onOpenMigrationWizard && (
+            <button
+              type="button"
+              onClick={onOpenMigrationWizard}
+              className="inline-flex items-center gap-1.5 bg-teal-50 hover:bg-teal-100 text-teal-900 border border-teal-200 px-3.5 py-2 rounded-xl text-xs font-extrabold cursor-pointer"
+            >
+              <ArrowRightLeft className="w-4 h-4 text-teal-700" />
+              نقل البيانات من النسخة القديمة
+            </button>
+          )}
+        </div>
       </div>
 
       {/* WhatsApp Connection Card */}
@@ -664,8 +727,18 @@ export default function SettingsView({ onGlobalRefresh, onOpenMigrationWizard }:
         )}
 
         {(waErr || (wa.status !== 'connected' && wa.lastError)) && (
-          <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs font-semibold leading-relaxed">
-            {waErr || wa.lastError}
+          <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs font-semibold leading-relaxed flex items-start justify-between gap-2">
+            <span>{waErr || wa.lastError}</span>
+            {waErr && (
+              <button
+                type="button"
+                onClick={() => setWaErr('')}
+                className="opacity-70 hover:opacity-100 cursor-pointer shrink-0"
+                aria-label="إغلاق التنبيه"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
           </div>
         )}
 
@@ -688,6 +761,7 @@ export default function SettingsView({ onGlobalRefresh, onOpenMigrationWizard }:
               onClick={async () => {
                 await copyTextSafe(wa.lanUrls![0]);
                 setCopiedLan(true);
+                notify('success', 'تم نسخ رابط الشبكة المحلية ✓');
                 setTimeout(() => setCopiedLan(false), 2000);
               }}
               className="inline-flex items-center gap-1 bg-slate-900 hover:bg-slate-800 text-white px-3 py-1.5 rounded-lg font-bold cursor-pointer"
@@ -729,12 +803,12 @@ export default function SettingsView({ onGlobalRefresh, onOpenMigrationWizard }:
                   />
                   <button
                     type="submit"
-                    className="bg-slate-900 hover:bg-slate-800 text-white px-4 py-2 rounded-xl text-xs font-bold cursor-pointer"
+                    disabled={serverBusy}
+                    className="bg-slate-900 hover:bg-slate-800 text-white px-4 py-2 rounded-xl text-xs font-bold cursor-pointer disabled:opacity-50"
                   >
-                    حفظ والاتصال
+                    {serverBusy ? 'جاري الاتصال...' : 'حفظ والاتصال'}
                   </button>
                 </div>
-                {serverMsg && <div className="text-xs font-bold text-emerald-700">{serverMsg}</div>}
               </form>
             )}
           </div>
@@ -946,13 +1020,6 @@ export default function SettingsView({ onGlobalRefresh, onOpenMigrationWizard }:
           </div>
         </div>
 
-        {savedMsg && (
-          <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-sm font-bold flex items-center gap-2">
-            <CheckCircle2 className="w-5 h-5" />
-            {savedMsg}
-          </div>
-        )}
-
         <div className="flex flex-wrap items-center justify-between gap-3">
           <button
             type="submit"
@@ -965,11 +1032,12 @@ export default function SettingsView({ onGlobalRefresh, onOpenMigrationWizard }:
 
           <button
             type="button"
+            disabled={resetBusy}
             onClick={handleResetStore}
-            className="flex items-center gap-1.5 bg-red-50 hover:bg-red-100 text-red-700 px-4 py-2.5 rounded-xl text-xs font-bold cursor-pointer"
+            className="flex items-center gap-1.5 bg-red-50 hover:bg-red-100 text-red-700 px-4 py-2.5 rounded-xl text-xs font-bold cursor-pointer disabled:opacity-50"
           >
             <Trash2 className="w-3.5 h-3.5" />
-            إعادة ضبط بيانات المتجر
+            {resetBusy ? 'جاري الضبط...' : 'إعادة ضبط بيانات المتجر'}
           </button>
         </div>
       </form>
@@ -1035,7 +1103,7 @@ export default function SettingsView({ onGlobalRefresh, onOpenMigrationWizard }:
               <div className="text-sm font-extrabold text-indigo-950">ملخص فحص الملف قبل الاستعادة</div>
               {restorePreview.exportedAt && (
                 <span className="text-[11px] font-bold text-indigo-700">
-                  تاريخ النسخة: {new Date(restorePreview.exportedAt).toLocaleString('ar-YE')}
+                  تاريخ النسخة: {formatLocalDateTimeDisplay(restorePreview.exportedAt)}
                 </span>
               )}
             </div>
@@ -1168,18 +1236,6 @@ export default function SettingsView({ onGlobalRefresh, onOpenMigrationWizard }:
                 </div>
               ))}
             </div>
-          </div>
-        )}
-
-        {backupMsg && (
-          <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-bold flex items-center gap-2">
-            <CheckCircle2 className="w-4 h-4 shrink-0" />
-            <span>{backupMsg}</span>
-          </div>
-        )}
-        {backupErr && (
-          <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs font-bold">
-            {backupErr}
           </div>
         )}
       </div>

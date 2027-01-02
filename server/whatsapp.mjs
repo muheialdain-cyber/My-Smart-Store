@@ -870,7 +870,9 @@ class WhatsAppManager {
       return { handled: false, reason: 'duplicate' };
     }
 
-    db.prepare("UPDATE customers SET updated_at = datetime('now','localtime') WHERE id = ?").run(customer.id);
+    db.prepare(
+      "UPDATE customers SET unread_count = COALESCE(unread_count, 0) + 1, updated_at = datetime('now','localtime') WHERE id = ?"
+    ).run(customer.id);
 
     if (customer.classification_source !== 'manual') {
       const heuristic = classifyContactFromContent({

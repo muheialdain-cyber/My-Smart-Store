@@ -16,23 +16,28 @@ import {
   Download,
 } from 'lucide-react';
 import { DashboardData } from '../types';
-import { apiFetch, fmtSar, fmtYer } from '../api';
+import { apiFetch, fmtSar, fmtYer, copyTextSafe } from '../api';
+import PageRefreshBar from './PageRefreshBar';
+import { useToast } from './ToastProvider';
 
 interface Props {
   data: DashboardData | null;
+  updatedAt?: number;
+  isFetching?: boolean;
   onRefresh: () => void;
   onNavigate: (tab: string) => void;
   onOpenDownload?: () => void;
 }
 
-export default function DashboardView({ data, onRefresh, onNavigate, onOpenDownload }: Props) {
+export default function DashboardView({ data, updatedAt, isFetching, onRefresh, onNavigate, onOpenDownload }: Props) {
+  const { notify } = useToast();
   const [quickRedPrice, setQuickRedPrice] = useState('');
   const [quickCurr, setQuickCurr] = useState<'SAR' | 'USD'>('SAR');
   const [quickResult, setQuickResult] = useState<any>(null);
+  const [calcBusy, setCalcBusy] = useState(false);
+  const [modeBusy, setModeBusy] = useState(false);
   const [busyId, setBusyId] = useState<number | null>(null);
   const [copied, setCopied] = useState(false);
-
-  const [actionNotice, setActionNotice] = useState<{ type: 'ok' | 'warn' | 'err'; text: string } | null>(null);
 
   if (!data) {
     return (
@@ -44,30 +49,37 @@ export default function DashboardView({ data, onRefresh, onNavigate, onOpenDownl
 
   async function handleQuickCalc(e: React.FormEvent) {
     e.preventDefault();
-    if (!quickRedPrice) return;
-    const res = await apiFetch('/api/shein/lookup', {
-      method: 'POST',
-      body: JSON.stringify({ manualRedPrice: Number(quickRedPrice), sourceCurrency: quickCurr }),
-    });
-    setQuickResult(res);
+    if (!quickRedPrice || calcBusy) return;
+    setCalcBusy(true);
+    try {
+      const res = await apiFetch('/api/shein/lookup', {
+        method: 'POST',
+        body: JSON.stringify({ manualRedPrice: Number(quickRedPrice), sourceCurrency: quickCurr }),
+      });
+      setQuickResult(res);
+    } catch (err: any) {
+      notify('error', err?.message || 'تعذر حساب السعر');
+    } finally {
+      setCalcBusy(false);
+    }
   }
 
   async function handleApproveDraft(id: number) {
     setBusyId(id);
-    setActionNotice(null);
     try {
       const res = await apiFetch(`/api/messages/${id}/approve`, { method: 'POST', body: JSON.stringify({}) });
       if (res?.delivery?.delivered) {
-        setActionNotice({ type: 'ok', text: 'تم إرسال الرد عبر واتساب بنجاح ✓' });
+        notify('success', 'تم إرسال الرد عبر واتساب بنجاح ✓');
       } else {
-        setActionNotice({
-          type: 'warn',
-          text: 'فشل الإرسال المباشر لأن واتساب غير متصل حالياً — بقيت الرسالة محفوظة في المحادثة لإعادة الإرسال فور الاتصال.',
-        });
+        notify(
+          'warn',
+          'فشل الإرسال المباشر لأن واتساب غير متصل حالياً — بقيت الرسالة محفوظة في المحادثة لإعادة الإرسال فور الاتصال.',
+          { sticky: true }
+        );
       }
       onRefresh();
     } catch (err: any) {
-      setActionNotice({ type: 'err', text: err?.message || 'تعذر اعتماد وإرسال الرد' });
+      notify('error', err?.message || 'تعذر اعتماد وإرسال الرد');
     } finally {
       setBusyId(null);
     }
@@ -75,27 +87,41 @@ export default function DashboardView({ data, onRefresh, onNavigate, onOpenDownl
 
   async function handleRejectDraft(id: number) {
     setBusyId(id);
-    setActionNotice(null);
     try {
       await apiFetch(`/api/messages/${id}/reject`, { method: 'POST' });
+      notify('info', 'تم إلغاء المسودة');
       onRefresh();
     } catch (err: any) {
-      setActionNotice({ type: 'err', text: err?.message || 'تعذر إلغاء المسودة' });
+      notify('error', err?.message || 'تعذر إلغاء المسودة');
     } finally {
       setBusyId(null);
     }
   }
 
   async function changeBotMode(mode: string) {
-    await apiFetch('/api/settings', {
-      method: 'PUT',
-      body: JSON.stringify({ bot_mode: mode }),
-    });
-    onRefresh();
+    if (modeBusy) return;
+    setModeBusy(true);
+    try {
+      await apiFetch('/api/settings', {
+        method: 'PUT',
+        body: JSON.stringify({ bot_mode: mode }),
+      });
+      notify('success', 'تم تحديث وضع الرد التلقائي ✓');
+      onRefresh();
+    } catch (err: any) {
+      notify('error', err?.message || 'تعذر تغيير وضع الرد');
+    } finally {
+      setModeBusy(false);
+    }
   }
 
   return (
     <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="text-xs font-bold text-slate-500">نظرة عامة على المبيعات والأرباح والردود</div>
+        <PageRefreshBar updatedAt={updatedAt} isFetching={isFetching} onRefresh={onRefresh} />
+      </div>
+
       {/* Top Status Banner */}
       <div className="bg-gradient-to-l from-rose-600 via-rose-500 to-pink-600 rounded-2xl p-6 text-white shadow-lg shadow-rose-200/60">
         <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
@@ -120,8 +146,9 @@ export default function DashboardView({ data, onRefresh, onNavigate, onOpenDownl
               ].map((m) => (
                 <button
                   key={m.id}
+                  disabled={modeBusy}
                   onClick={() => changeBotMode(m.id)}
-                  className={`px-3 py-1.5 rounded-lg transition cursor-pointer ${
+                  className={`px-3 py-1.5 rounded-lg transition cursor-pointer disabled:opacity-50 ${
                     settings.bot_mode === m.id
                       ? 'bg-white text-rose-600 shadow-sm'
                       : 'text-white/90 hover:bg-white/10'
@@ -132,7 +159,6 @@ export default function DashboardView({ data, onRefresh, onNavigate, onOpenDownl
               ))}
             </div>
 
-            {/* Direct App Download Button */}
             {onOpenDownload && (
               <button
                 onClick={onOpenDownload}
@@ -143,7 +169,6 @@ export default function DashboardView({ data, onRefresh, onNavigate, onOpenDownl
               </button>
             )}
 
-            {/* WhatsApp Status Button */}
             <button
               onClick={() => onNavigate('settings')}
               className="flex items-center gap-2 bg-white text-slate-900 hover:bg-rose-50 px-4 py-2 rounded-xl text-sm font-bold shadow-sm transition cursor-pointer"
@@ -240,7 +265,6 @@ export default function DashboardView({ data, onRefresh, onNavigate, onOpenDownl
 
       {/* Main Two Columns: Pending AI Drafts + Quick Red Price Calculator */}
       <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">
-        {/* Pending Bot Replies */}
         <div className="lg:col-span-3 bg-white rounded-2xl border border-slate-100 shadow-sm p-5">
           <div className="flex items-center justify-between mb-4">
             <div className="flex items-center gap-2">
@@ -259,23 +283,6 @@ export default function DashboardView({ data, onRefresh, onNavigate, onOpenDownl
               فتح كل المحادثات ←
             </button>
           </div>
-
-          {actionNotice && (
-            <div
-              className={`mb-4 p-3 rounded-xl border text-xs font-bold flex items-center justify-between gap-2 ${
-                actionNotice.type === 'ok'
-                  ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-                  : actionNotice.type === 'warn'
-                  ? 'bg-amber-50 border-amber-200 text-amber-950'
-                  : 'bg-red-50 border-red-200 text-red-900'
-              }`}
-            >
-              <span>{actionNotice.text}</span>
-              <button type="button" onClick={() => setActionNotice(null)} className="cursor-pointer opacity-70 hover:opacity-100">
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-          )}
 
           {recentDrafts.length === 0 ? (
             <div className="text-center py-10 bg-slate-50 rounded-xl border border-dashed border-slate-200">
@@ -310,11 +317,11 @@ export default function DashboardView({ data, onRefresh, onNavigate, onOpenDownl
                       </span>
                       <div>
                         <div className="font-bold text-sm text-slate-900">{d.customer_name}</div>
-                        <div className="text-xs text-slate-400">{d.customer_phone}</div>
+                        <div className="text-xs text-slate-400">{d.customer_phone || 'محادثة واتساب'}</div>
                       </div>
                     </div>
                     <span className="text-[11px] bg-amber-100 text-amber-800 px-2 py-0.5 rounded-full font-bold">
-                      مسودة ذكية
+                      مسودة مقترحة
                     </span>
                   </div>
                   <p className="text-sm text-slate-700 whitespace-pre-line bg-white p-3 rounded-lg border border-rose-100/80 leading-relaxed">
@@ -327,12 +334,12 @@ export default function DashboardView({ data, onRefresh, onNavigate, onOpenDownl
                       className="flex-1 flex items-center justify-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold py-2 rounded-lg transition cursor-pointer disabled:opacity-50"
                     >
                       <Check className="w-4 h-4" />
-                      اعتماد وإرسال للزبونة
+                      {busyId === d.id ? 'جاري الإرسال...' : 'اعتماد وإرسال للزبونة'}
                     </button>
                     <button
                       disabled={busyId === d.id}
                       onClick={() => handleRejectDraft(d.id)}
-                      className="px-3 py-2 bg-white hover:bg-red-50 text-red-600 border border-red-200 rounded-lg text-xs font-bold transition cursor-pointer"
+                      className="px-3 py-2 bg-white hover:bg-red-50 text-red-600 border border-red-200 rounded-lg text-xs font-bold transition cursor-pointer disabled:opacity-50"
                     >
                       <X className="w-4 h-4" />
                     </button>
@@ -378,9 +385,10 @@ export default function DashboardView({ data, onRefresh, onNavigate, onOpenDownl
 
               <button
                 type="submit"
-                className="w-full bg-rose-600 hover:bg-rose-700 text-white font-bold py-2.5 rounded-xl text-sm transition cursor-pointer"
+                disabled={calcBusy || !quickRedPrice}
+                className="w-full bg-rose-600 hover:bg-rose-700 text-white font-bold py-2.5 rounded-xl text-sm transition cursor-pointer disabled:opacity-50"
               >
-                احسبي السعر بالريال السعودي واليمني
+                {calcBusy ? 'جاري الحساب...' : 'احسبي السعر بالريال السعودي واليمني'}
               </button>
             </form>
 
@@ -408,8 +416,9 @@ export default function DashboardView({ data, onRefresh, onNavigate, onOpenDownl
                   </div>
                 </div>
                 <button
-                  onClick={() => {
-                    navigator.clipboard.writeText(quickResult.suggestedReply || '');
+                  type="button"
+                  onClick={async () => {
+                    await copyTextSafe(quickResult.suggestedReply || '');
                     setCopied(true);
                     setTimeout(() => setCopied(false), 1800);
                   }}

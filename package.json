@@ -15,15 +15,18 @@
     "start": "node server/index.mjs",
     "test:e2e": "node scripts/test-e2e.mjs",
     "test:phase1": "node scripts/test-phase1.mjs",
+    "test:phase2": "node scripts/test-phase2-playwright.mjs",
     "analyze:chat": "node scripts/import-whatsapp-chat.mjs",
     "sync": "powershell -ExecutionPolicy Bypass -File scripts/sync-to-github.ps1"
   },
   "dependencies": {
     "@capacitor-community/sqlite": "7.0.3",
+    "@capacitor-mlkit/barcode-scanning": "7.5.0",
     "@capacitor/core": "7.6.11",
     "@capacitor/filesystem": "7.1.9",
     "@capacitor/share": "7.0.4",
     "@google/genai": "^3.8.0",
+    "@tanstack/react-query": "5.109.0",
     "@whiskeysockets/baileys": "^6.7.16",
     "cheerio": "^1.0.0",
     "cors": "^2.8.5",
@@ -34,11 +37,13 @@
     "pino": "^9.6.0",
     "qrcode": "^1.5.4",
     "react": "^19.0.0",
-    "react-dom": "^19.0.0"
+    "react-dom": "^19.0.0",
+    "react-error-boundary": "6.1.7"
   },
   "devDependencies": {
     "@capacitor/android": "7.6.11",
     "@capacitor/cli": "7.6.11",
+    "@playwright/test": "1.66.1",
     "@tailwindcss/vite": "^4.0.9",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",

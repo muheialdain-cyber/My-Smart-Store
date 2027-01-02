@@ -350,6 +350,7 @@ app.get('/api/chats', (req, res) => {
 app.get('/api/chats/:customerId/messages', (req, res) => {
   const customerId = Number(req.params.customerId);
   const q = String(req.query.q || '').trim();
+  db.prepare('UPDATE customers SET unread_count = 0 WHERE id = ?').run(customerId);
   const summary = getCustomerSummary(customerId);
   if (!summary) return res.status(404).json({ error: 'جهة الاتصال غير موجودة' });
   let sql = 'SELECT * FROM messages WHERE customer_id = ?';
@@ -534,12 +535,26 @@ app.patch('/api/customers/:id', (req, res) => {
   const id = Number(req.params.id);
   const existing = db.prepare('SELECT * FROM customers WHERE id = ?').get(id);
   if (!existing) return res.status(404).json({ error: 'جهة الاتصال غير موجودة' });
-  const name = req.body.name ?? existing.name;
+  const name = req.body.name !== undefined ? String(req.body.name).trim() || existing.name : existing.name;
   const city = req.body.city ?? existing.city;
   const notes = req.body.notes ?? existing.notes;
   const ai_enabled = req.body.ai_enabled !== undefined ? (req.body.ai_enabled ? 1 : 0) : existing.ai_enabled;
-  db.prepare("UPDATE customers SET name = ?, city = ?, notes = ?, ai_enabled = ?, updated_at = datetime('now','localtime') WHERE id = ?")
-    .run(name, city, notes, ai_enabled, id);
+  let phone = existing.phone;
+  let jid = existing.jid;
+  if (req.body.phone !== undefined) {
+    const cleanPhone = normalizePhone(req.body.phone);
+    if (cleanPhone && cleanPhone !== existing.phone) {
+      const dup = db.prepare('SELECT id, name FROM customers WHERE phone = ? AND id != ?').get(cleanPhone, id);
+      if (dup) {
+        return res.status(409).json({ error: `رقم الواتساب (${cleanPhone}) مسجّل لجهة اتصال أخرى (${dup.name})` });
+      }
+      phone = cleanPhone;
+      if (!jid || jid.endsWith('@s.whatsapp.net')) jid = `${cleanPhone}@s.whatsapp.net`;
+    }
+  }
+  db.prepare(
+    "UPDATE customers SET name = ?, phone = ?, jid = ?, city = ?, notes = ?, ai_enabled = ?, updated_at = datetime('now','localtime') WHERE id = ?"
+  ).run(name, phone, jid, city, notes, ai_enabled, id);
   if (req.body.contact_type && ['customer', 'supplier', 'other'].includes(req.body.contact_type)) {
     reclassifyContact(id, req.body.contact_type, 'manual');
   }
@@ -569,6 +584,31 @@ app.post('/api/customers/:id/payments', (req, res) => {
     .run(customerId, amountSar, amountYer, currency, req.body.method || 'كريمي', req.body.note || '');
 
   res.json(getCustomerSummary(customerId));
+});
+
+app.patch('/api/payments/:id', (req, res) => {
+  const id = Number(req.params.id);
+  const existing = db.prepare('SELECT * FROM payments WHERE id = ?').get(id);
+  if (!existing) return res.status(404).json({ error: 'الدفعة المالية غير موجودة' });
+  const settings = getSettings();
+  const rate = Number(settings.sar_to_yer_rate || 530);
+  const currency = req.body.currency ? (req.body.currency === 'YER' ? 'YER' : 'SAR') : existing.currency;
+  const rawAmount =
+    req.body.amount !== undefined
+      ? Number(req.body.amount)
+      : currency === 'YER'
+      ? Number(existing.amount_yer)
+      : Number(existing.amount_sar);
+  if (!Number.isFinite(rawAmount) || rawAmount <= 0) {
+    return res.status(400).json({ error: 'يرجى إدخال مبلغ صحيح أكبر من صفر' });
+  }
+  const amountSar = currency === 'SAR' ? Number(rawAmount.toFixed(2)) : Number((rawAmount / rate).toFixed(2));
+  const amountYer = currency === 'YER' ? Math.round(rawAmount) : Math.round(rawAmount * rate);
+  const method = req.body.method !== undefined ? String(req.body.method) : existing.method;
+  const note = req.body.note !== undefined ? String(req.body.note) : existing.note;
+  db.prepare('UPDATE payments SET amount_sar = ?, amount_yer = ?, currency = ?, method = ?, note = ? WHERE id = ?')
+    .run(amountSar, amountYer, currency, method, note, id);
+  res.json(getCustomerSummary(existing.customer_id));
 });
 
 app.delete('/api/payments/:id', (req, res) => {
@@ -898,6 +938,33 @@ app.post('/api/catalog', upload.single('image'), (req, res) => {
   res.json(db.prepare('SELECT * FROM catalog_items WHERE id = ?').get(ins.lastInsertRowid));
 });
 
+app.patch('/api/catalog/:id', upload.single('image'), (req, res) => {
+  const id = Number(req.params.id);
+  const existing = db.prepare('SELECT * FROM catalog_items WHERE id = ?').get(id);
+  if (!existing) return res.status(404).json({ error: 'منتج الكتالوج غير موجود' });
+  const b = req.body || {};
+  const settings = getSettings();
+  const rate = Number(settings.sar_to_yer_rate || 530);
+  const title = b.title !== undefined ? String(b.title).trim() || existing.title : existing.title;
+  const category = b.category !== undefined ? String(b.category) : existing.category;
+  const supplierName = b.supplier_name !== undefined ? String(b.supplier_name) : existing.supplier_name;
+  const supplierPhone = b.supplier_phone !== undefined ? String(b.supplier_phone) : existing.supplier_phone;
+  const sku = b.sku !== undefined ? String(b.sku) : existing.sku;
+  const keywords = b.keywords !== undefined ? String(b.keywords) : existing.keywords;
+  const costSar = b.cost_sar !== undefined ? Number(b.cost_sar || 0) : existing.cost_sar;
+  const sellSar = b.sell_sar !== undefined ? Number(b.sell_sar || 0) : existing.sell_sar;
+  const costYer = Math.round(costSar * rate);
+  const sellYer = Math.round(sellSar * rate);
+  const imageUrl = req.file ? `/uploads/${req.file.filename}` : b.image_url !== undefined ? String(b.image_url) : existing.image_url;
+
+  db.prepare(`
+    UPDATE catalog_items
+    SET title=?, category=?, supplier_name=?, supplier_phone=?, sku=?, cost_sar=?, sell_sar=?, cost_yer=?, sell_yer=?, image_url=?, keywords=?
+    WHERE id=?
+  `).run(title, category, supplierName, supplierPhone, sku, costSar, sellSar, costYer, sellYer, imageUrl, keywords, id);
+  res.json(db.prepare('SELECT * FROM catalog_items WHERE id = ?').get(id));
+});
+
 app.delete('/api/catalog/:id', (req, res) => {
   db.prepare('DELETE FROM catalog_items WHERE id = ?').run(Number(req.params.id));
   res.json({ ok: true });
@@ -914,7 +981,7 @@ app.get('/api/batches', (req, res) => {
         SELECT oi.*, c.name AS customer_name, c.phone AS customer_phone, c.bag_number
         FROM order_items oi
         JOIN customers c ON c.id = oi.customer_id
-        WHERE oi.batch_id = ? AND oi.status != 'cancelled'
+        WHERE oi.batch_id = ? AND oi.status NOT IN ('quoted', 'cancelled')
         ORDER BY oi.supplier_name, oi.id DESC
       `)
       .all(b.id);
@@ -955,20 +1022,34 @@ app.patch('/api/batches/:id', (req, res) => {
   const existing = db.prepare('SELECT * FROM batches WHERE id = ?').get(id);
   if (!existing) return res.status(404).json({ error: 'الدفعة غير موجودة' });
 
+  const name = req.body.name !== undefined ? String(req.body.name).trim() || existing.name : existing.name;
   const status = req.body.status ?? existing.status;
   const coupon = req.body.coupon_discount_sar !== undefined ? Number(req.body.coupon_discount_sar) : existing.coupon_discount_sar;
   const extraShip = req.body.extra_shipping_sar !== undefined ? Number(req.body.extra_shipping_sar) : existing.extra_shipping_sar;
   const notes = req.body.notes ?? existing.notes;
 
-  db.prepare('UPDATE batches SET status = ?, coupon_discount_sar = ?, extra_shipping_sar = ?, notes = ? WHERE id = ?')
-    .run(status, coupon, extraShip, notes, id);
+  db.prepare('UPDATE batches SET name = ?, status = ?, coupon_discount_sar = ?, extra_shipping_sar = ?, notes = ? WHERE id = ?')
+    .run(name, status, coupon, extraShip, notes, id);
 
-  // Propagate batch status to items when advancing stage (ordered -> shipping -> arrived)
-  if (req.body.propagateStatus && ['ordered', 'shipping', 'arrived'].includes(status)) {
-    db.prepare("UPDATE order_items SET status = ? WHERE batch_id = ? AND status NOT IN ('sorted','delivered','cancelled')")
-      .run(status, id);
+  // Propagate batch status to confirmed/active items only — NEVER touch quoted or cancelled items!
+  if (req.body.propagateStatus && ['ordered', 'shipping', 'arrived', 'completed'].includes(status)) {
+    const nextItemStatus = status === 'completed' ? 'delivered' : status;
+    if (status === 'completed') {
+      db.prepare("UPDATE order_items SET status = 'delivered' WHERE batch_id = ? AND status NOT IN ('quoted','cancelled')")
+        .run(id);
+    } else {
+      db.prepare("UPDATE order_items SET status = ? WHERE batch_id = ? AND status NOT IN ('quoted','sorted','delivered','cancelled')")
+        .run(nextItemStatus, id);
+    }
   }
   res.json(db.prepare('SELECT * FROM batches WHERE id = ?').get(id));
+});
+
+app.delete('/api/batches/:id', (req, res) => {
+  const id = Number(req.params.id);
+  db.prepare('UPDATE order_items SET batch_id = NULL WHERE batch_id = ?').run(id);
+  db.prepare('DELETE FROM batches WHERE id = ?').run(id);
+  res.json({ ok: true });
 });
 
 // ===================== ARRIVAL CAMERA BARCODE / SKU SORTER =====================

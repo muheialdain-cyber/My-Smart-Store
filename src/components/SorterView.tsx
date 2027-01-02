@@ -1,10 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import { Html5Qrcode } from 'html5-qrcode';
+import { BarcodeScanner } from '@capacitor-mlkit/barcode-scanning';
 import {
   Camera,
   CameraOff,
   Search,
-  CheckCircle2,
   Send,
   Package,
   Sparkles,
@@ -12,6 +13,10 @@ import {
 } from 'lucide-react';
 import { OrderItem } from '../types';
 import { apiFetch, fmtSar, fmtYer, STATUS_META, openWhatsAppDirect } from '../api';
+import { isNativeAndroid } from '../nativeWhatsApp';
+import { invalidateStoreQueries } from '../queryClient';
+import PageRefreshBar from './PageRefreshBar';
+import { useToast } from './ToastProvider';
 
 interface Props {
   onGlobalRefresh: () => void;
@@ -38,23 +43,27 @@ function playBeep() {
 }
 
 export default function SorterView({ onGlobalRefresh }: Props) {
+  const { notify } = useToast();
   const [query, setQuery] = useState('');
   const [matches, setMatches] = useState<OrderItem[]>([]);
-  const [arrivedList, setArrivedList] = useState<OrderItem[]>([]);
   const [cameraActive, setCameraActive] = useState(false);
+  const [cameraBusy, setCameraBusy] = useState(false);
   const [cameraError, setCameraError] = useState('');
-  const [statusNotice, setStatusNotice] = useState('');
+  const [lookupBusy, setLookupBusy] = useState(false);
   const [busyId, setBusyId] = useState<number | null>(null);
   const scannerRef = useRef<Html5Qrcode | null>(null);
   const lastCodeRef = useRef<string>('');
+  const onAndroid = isNativeAndroid();
 
-  async function loadArrived() {
-    const list = await apiFetch<OrderItem[]>('/api/order-items?status=arrived');
-    setArrivedList(list);
-  }
+  const arrivedQuery = useQuery<OrderItem[]>({
+    queryKey: ['sorter-arrived'],
+    queryFn: () => apiFetch<OrderItem[]>('/api/order-items?status=arrived'),
+    refetchInterval: 10000,
+  });
+
+  const arrivedList = arrivedQuery.data ?? [];
 
   useEffect(() => {
-    loadArrived();
     return () => {
       stopCamera();
     };
@@ -64,21 +73,60 @@ export default function SorterView({ onGlobalRefresh }: Props) {
     const clean = code.trim();
     if (!clean) return;
     setQuery(clean);
-    const res = await apiFetch<{ matches: OrderItem[] }>(`/api/sorter/lookup?q=${encodeURIComponent(clean)}`);
-    setMatches(res.matches || []);
-    if (res.matches?.length > 0) {
-      playBeep();
+    setLookupBusy(true);
+    try {
+      const res = await apiFetch<{ matches: OrderItem[] }>(`/api/sorter/lookup?q=${encodeURIComponent(clean)}`);
+      setMatches(res.matches || []);
+      if (res.matches?.length > 0) {
+        playBeep();
+      } else {
+        notify('info', `لا توجد قطعة مطابقة للكود أو الاسم «${clean}»`);
+      }
+    } catch (err: any) {
+      notify('error', err?.message || 'تعذر البحث عن القطعة');
+    } finally {
+      setLookupBusy(false);
     }
   }
 
   async function startCamera() {
     setCameraError('');
+    setCameraBusy(true);
+
     try {
-      const scanner = new Html5Qrcode('smart-store-barcode-reader');
+      // P2-8: On Android APK use native Google MLKit Barcode Scanning (zero DOM/WebView crash!)
+      if (onAndroid) {
+        try {
+          const perm = await BarcodeScanner.requestPermissions();
+          if (perm.camera !== 'granted' && perm.camera !== 'limited') {
+            setCameraError('يرجى السماح بصلاحية الكاميرا من إعدادات الهاتف لمسح الباركود.');
+            return;
+          }
+          const { barcodes } = await BarcodeScanner.scan();
+          const rawVal = barcodes?.[0]?.rawValue || barcodes?.[0]?.displayValue || '';
+          if (rawVal) {
+            await lookupCode(rawVal);
+          }
+          return;
+        } catch (mlErr: any) {
+          if (/cancel/i.test(String(mlErr?.message || ''))) return;
+          // Fall through cleanly to isolated HTML5 scanner if Google Play Services MLKit is missing on device
+        }
+      }
+
+      // P2-8: Browser fallback — `#smart-store-barcode-host` is ALWAYS empty of React children!
+      await stopCamera();
+      const hostEl = document.getElementById('smart-store-barcode-host');
+      if (!hostEl) {
+        setCameraError('تعذر العثور على حاوية الكاميرا.');
+        return;
+      }
+      hostEl.innerHTML = '';
+      const scanner = new Html5Qrcode('smart-store-barcode-host');
       scannerRef.current = scanner;
       await scanner.start(
         { facingMode: 'environment' },
-        { fps: 10, qrbox: { width: 260, height: 140 } },
+        { fps: 10, qrbox: { width: 250, height: 130 } },
         (decodedText) => {
           if (decodedText && decodedText !== lastCodeRef.current) {
             lastCodeRef.current = decodedText;
@@ -92,31 +140,36 @@ export default function SorterView({ onGlobalRefresh }: Props) {
       );
       setCameraActive(true);
     } catch (err: any) {
+      setCameraActive(false);
       setCameraError(
-        'تعذر فتح الكاميرا (تأكدي من إعطاء صلاحية الكاميرا للمتصفح أو استخدمي البحث السريع بالكود أدناه).'
+        'تعذر فتح الكاميرا (تأكدي من إعطاء صلاحية الكاميرا أو استخدمي البحث السريع بالكود أدناه).'
       );
-      console.error(err);
+      notify('warn', 'تعذر تشغيل الكاميرا — يمكنك البحث بالكود أو اختيار القطعة من القائمة أدناه');
+    } finally {
+      setCameraBusy(false);
     }
   }
 
   async function stopCamera() {
-    if (scannerRef.current) {
+    const sc = scannerRef.current;
+    scannerRef.current = null;
+    if (sc) {
       try {
-        if (scannerRef.current.isScanning) {
-          await scannerRef.current.stop();
+        if (sc.isScanning) {
+          await sc.stop();
         }
-        scannerRef.current.clear();
+        sc.clear();
       } catch {
-        // ignore
+        // ignore cleanup race
       }
-      scannerRef.current = null;
     }
+    const hostEl = document.getElementById('smart-store-barcode-host');
+    if (hostEl) hostEl.innerHTML = '';
     setCameraActive(false);
   }
 
   async function handleMarkSorted(item: OrderItem, notifyCustomer: boolean) {
     setBusyId(item.id);
-    setStatusNotice('');
     try {
       const res = await apiFetch(`/api/sorter/mark-sorted/${item.id}`, {
         method: 'POST',
@@ -132,16 +185,21 @@ export default function SorterView({ onGlobalRefresh }: Props) {
           `بشرى سارة يا ${item.customer_name} 🎉🌸\nوصلت طلبيتك وتم فرزها في الكيس رقم #${item.bag_number} ✅\n🛍️ القطعة: ${item.title}${remText}\nتواصلي معنا لتنسيق الاستلام ✨`
         );
       }
-      setStatusNotice(
+      // P2-5: Use auto-dismissing toast instead of stuck top banner!
+      notify(
+        'success',
         notifyCustomer
           ? res.delivery?.delivery?.delivered
-            ? `تم فرز القطعة في كيس #${item.bag_number} (${item.customer_name}) وإرسال رسالة واتساب «وصل طلبك!» بنجاح ✓`
-            : `تم فرز القطعة في كيس #${item.bag_number} (${item.customer_name}) وفتح واتساب بإشعار الوصول جاهزاً للإرسال ✓`
+            ? `تم فرز القطعة في كيس #${item.bag_number} (${item.customer_name}) وإرسال رسالة واتساب «وصل طلبك!» ✓`
+            : `تم فرز القطعة في كيس #${item.bag_number} (${item.customer_name}) وفتح واتساب بإشعار الوصول ✓`
           : `تم تسجيل الفرز بنجاح — ضعيها في كيس رقم #${item.bag_number} (${item.customer_name}) ✓`
       );
-      await loadArrived();
+      invalidateStoreQueries();
+      await arrivedQuery.refetch();
       if (query) await lookupCode(query);
       onGlobalRefresh();
+    } catch (err: any) {
+      notify('error', err?.message || 'تعذر تسجيل الفرز');
     } finally {
       setBusyId(null);
     }
@@ -149,19 +207,19 @@ export default function SorterView({ onGlobalRefresh }: Props) {
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-xl font-extrabold text-slate-900">ماسح فرز الطلبيات بالكاميرا (لمن هذه القطعة؟)</h1>
-        <p className="text-xs text-slate-500">
-          عند وصول شحنة شي إن أو التجار: امسحي باركود الكيس بالكاميرا (أو ابحثي بالكود/الاسم) ليظهر لكِ فوراً اسم الزبونة ورقم كيسها والمبلغ المتبقي!
-        </p>
-      </div>
-
-      {statusNotice && (
-        <div className="p-4 rounded-2xl bg-emerald-50 border-2 border-emerald-300 text-emerald-900 font-bold text-sm flex items-center gap-2.5">
-          <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
-          <span>{statusNotice}</span>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-extrabold text-slate-900">ماسح فرز الطلبيات بالكاميرا (لمن هذه القطعة؟)</h1>
+          <p className="text-xs text-slate-500">
+            عند وصول شحنة شي إن أو التجار: امسحي باركود الكيس بالكاميرا (أو ابحثي بالكود/الاسم) ليظهر لكِ فوراً اسم الزبونة ورقم كيسها والمبلغ المتبقي
+          </p>
         </div>
-      )}
+        <PageRefreshBar
+          updatedAt={arrivedQuery.dataUpdatedAt}
+          isFetching={arrivedQuery.isFetching}
+          onRefresh={() => arrivedQuery.refetch()}
+        />
+      </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         {/* Scanner & Search Panel */}
@@ -173,14 +231,17 @@ export default function SorterView({ onGlobalRefresh }: Props) {
             </h2>
             {!cameraActive ? (
               <button
+                type="button"
+                disabled={cameraBusy}
                 onClick={startCamera}
-                className="flex items-center gap-1.5 bg-rose-600 hover:bg-rose-700 text-white px-3.5 py-2 rounded-xl text-xs font-bold cursor-pointer"
+                className="flex items-center gap-1.5 bg-rose-600 hover:bg-rose-700 text-white px-3.5 py-2 rounded-xl text-xs font-bold cursor-pointer disabled:opacity-50"
               >
                 <Camera className="w-4 h-4" />
-                تشغيل الكاميرا
+                {cameraBusy ? 'جاري الفتح...' : onAndroid ? 'مسح الباركود بالكاميرا' : 'تشغيل الكاميرا'}
               </button>
             ) : (
               <button
+                type="button"
                 onClick={stopCamera}
                 className="flex items-center gap-1.5 bg-slate-800 hover:bg-slate-900 text-white px-3.5 py-2 rounded-xl text-xs font-bold cursor-pointer"
               >
@@ -190,21 +251,22 @@ export default function SorterView({ onGlobalRefresh }: Props) {
             )}
           </div>
 
+          {/* P2-8: Isolated camera wrapper — React NEVER mounts children inside `#smart-store-barcode-host`! */}
           <div
-            id="smart-store-barcode-reader"
-            className={`w-full rounded-2xl overflow-hidden bg-slate-900 transition-all ${
-              cameraActive ? 'min-h-[240px]' : 'h-32 flex items-center justify-center'
+            className={`relative w-full rounded-2xl overflow-hidden bg-slate-900 transition-all ${
+              cameraActive ? 'min-h-[240px]' : 'h-32'
             }`}
           >
+            <div id="smart-store-barcode-host" className="w-full h-full" />
             {!cameraActive && (
-              <div className="text-center text-slate-400 text-xs px-4">
-                اضغطي «تشغيل الكاميرا» ووجهيها نحو باركود كيس شي إن المطبوع (كود SKU)
+              <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-center text-slate-300 text-xs px-4">
+                اضغطي «{onAndroid ? 'مسح الباركود بالكاميرا' : 'تشغيل الكاميرا'}» ووجهيها نحو باركود كيس شي إن المطبوع (كود SKU)
               </div>
             )}
           </div>
 
           {cameraError && (
-            <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-xs">
+            <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-xs font-semibold">
               {cameraError}
             </div>
           )}
@@ -230,10 +292,11 @@ export default function SorterView({ onGlobalRefresh }: Props) {
               />
               <button
                 type="submit"
-                className="bg-slate-900 hover:bg-slate-800 text-white px-4 rounded-xl text-xs font-bold flex items-center gap-1 cursor-pointer"
+                disabled={lookupBusy || !query.trim()}
+                className="bg-slate-900 hover:bg-slate-800 text-white px-4 rounded-xl text-xs font-bold flex items-center gap-1 cursor-pointer disabled:opacity-50"
               >
                 <Search className="w-4 h-4" />
-                بحث
+                {lookupBusy ? '...' : 'بحث'}
               </button>
             </div>
           </form>
@@ -267,7 +330,7 @@ export default function SorterView({ onGlobalRefresh }: Props) {
                       <div>
                         <div className="text-xl font-extrabold text-slate-900">{m.customer_name}</div>
                         <div className="text-xs text-slate-500">
-                          {m.customer_phone} {m.customer_city && `• ${m.customer_city}`}
+                          {m.customer_phone || 'بدون رقم ظاهر'} {m.customer_city && `• ${m.customer_city}`}
                         </div>
                       </div>
                     </div>
@@ -307,12 +370,12 @@ export default function SorterView({ onGlobalRefresh }: Props) {
                       className="flex-1 flex items-center justify-center gap-2 bg-emerald-600 hover:bg-emerald-700 text-white py-2.5 px-4 rounded-xl text-xs font-extrabold cursor-pointer disabled:opacity-50"
                     >
                       <Send className="w-4 h-4" />
-                      تأكيد الفرز + إرسال رسالة واتساب «وصل طلبك!»
+                      {busyId === m.id ? 'جاري التسجيل...' : 'تأكيد الفرز + إرسال رسالة واتساب «وصل طلبك!»'}
                     </button>
                     <button
                       disabled={busyId === m.id}
                       onClick={() => handleMarkSorted(m, false)}
-                      className="bg-white hover:bg-slate-100 text-slate-800 border border-slate-200 py-2.5 px-4 rounded-xl text-xs font-bold cursor-pointer"
+                      className="bg-white hover:bg-slate-100 text-slate-800 border border-slate-200 py-2.5 px-4 rounded-xl text-xs font-bold cursor-pointer disabled:opacity-50"
                     >
                       تأكيد الفرز فقط
                     </button>
@@ -324,7 +387,7 @@ export default function SorterView({ onGlobalRefresh }: Props) {
         </div>
       </div>
 
-      {/* Visual Gallery of Arrived Unsorted Items (also great for local wholesaler items without barcodes!) */}
+      {/* Visual Gallery of Arrived Unsorted Items */}
       <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-5">
         <h2 className="font-bold text-sm text-slate-900 mb-3">
           كل القطع الواصلة وبانتظار الفرز ({arrivedList.length}) — اضغطي على أي قطعة لفرزها فوراً

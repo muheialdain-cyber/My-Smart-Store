@@ -1,4 +1,5 @@
-import React, { useEffect, useState, useRef } from 'react';
+import React, { useEffect, useState, useRef, useMemo } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import {
   Send,
   Bot,
@@ -26,10 +27,16 @@ import {
   ExternalLink,
   Loader2,
   ShoppingCart,
+  ArrowRight,
+  UserCheck,
 } from 'lucide-react';
 import { Customer, ChatMessage, ArchiveStats, CatalogItem } from '../types';
 import { apiFetch, fmtSar, fmtYer, openWhatsAppDirect } from '../api';
 import { buildSheinSearchUrl } from '../utils/geminiClient';
+import { invalidateStoreQueries } from '../queryClient';
+import { formatLocalDateTimeDisplay, parseStoreDate } from '../utils/dateTime';
+import PageRefreshBar from './PageRefreshBar';
+import { useToast } from './ToastProvider';
 
 interface Props {
   onGlobalRefresh: () => void;
@@ -60,23 +67,25 @@ const CONTACT_TYPE_META: Record<
 };
 
 export default function ChatsView({ onGlobalRefresh }: Props) {
-  const [chats, setChats] = useState<Customer[]>([]);
-  const [archiveStats, setArchiveStats] = useState<ArchiveStats | null>(null);
+  const { notify } = useToast();
+
   const [searchQuery, setSearchQuery] = useState('');
   const [contactTypeTab, setContactTypeTab] = useState<'all' | 'customer' | 'supplier' | 'other'>('all');
   const [chatFilter, setChatFilter] = useState<'all' | 'drafts' | 'deleted' | 'media'>('all');
   const [threadSearch, setThreadSearch] = useState('');
 
   const [selectedId, setSelectedId] = useState<number | null>(null);
-  const [activeCustomer, setActiveCustomer] = useState<Customer | null>(null);
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  // P2-7: On mobile (< lg), start with chat list visible; tapping a chat opens full-screen conversation with Back button
+  const [mobileShowThread, setMobileShowThread] = useState(false);
+
   const [replyText, setReplyText] = useState('');
   const [draftEdits, setDraftEdits] = useState<Record<number, string>>({});
   const [sending, setSending] = useState(false);
+  const [busyMsgId, setBusyMsgId] = useState<number | null>(null);
+  const [busyHeader, setBusyHeader] = useState(false);
+  const [retryingId, setRetryingId] = useState<number | null>(null);
 
-  // Expanded original-text history for edited messages
   const [expandedEdits, setExpandedEdits] = useState<Record<number, boolean>>({});
-  // Full image preview lightbox
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
 
   // Manual incoming message entry state
@@ -97,179 +106,287 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
   const [importSenders, setImportSenders] = useState<Array<{ name: string; count: number }>>([]);
   const [importPreviewCount, setImportPreviewCount] = useState<number | null>(null);
   const [importLoading, setImportLoading] = useState(false);
-  const [importNotice, setImportNotice] = useState('');
 
   // Inline quick Red Price modal for quoted items
   const [quickRedVal, setQuickRedVal] = useState('');
   const [pricingItemId, setPricingItemId] = useState<number | null>(null);
-  const [catalogItems, setCatalogItems] = useState<CatalogItem[]>([]);
   const [selectedCatalogByItem, setSelectedCatalogByItem] = useState<Record<number, string>>({});
   const [imageInsights, setImageInsights] = useState<Record<number, any>>({});
   const [analyzingMsgId, setAnalyzingMsgId] = useState<number | null>(null);
 
+  // P2-2: Track scroll position so polling NEVER yanks the user down while reading older messages
+  const feedRef = useRef<HTMLDivElement>(null);
   const endRef = useRef<HTMLDivElement>(null);
+  const isNearBottomRef = useRef<boolean>(true);
+  const prevThreadIdRef = useRef<number | null>(null);
+  const prevMsgCountRef = useRef<number>(0);
 
-  async function loadChats(q = searchQuery, f = chatFilter, t = contactTypeTab) {
-    const qs = new URLSearchParams();
-    if (q.trim()) qs.set('q', q.trim());
-    if (f !== 'all') qs.set('filter', f);
-    if (t !== 'all') qs.set('type', t);
-    const queryStr = qs.toString() ? `?${qs.toString()}` : '';
-    const [list, stats] = await Promise.all([
-      apiFetch<Customer[]>(`/api/chats${queryStr}`),
-      apiFetch<ArchiveStats>('/api/archive/stats'),
-    ]);
-    setChats(list);
-    setArchiveStats(stats);
-    if (!selectedId && list.length > 0) {
-      setSelectedId(list[0].id);
-    }
-  }
+  const chatsQuery = useQuery({
+    queryKey: ['chats', searchQuery.trim(), chatFilter, contactTypeTab],
+    queryFn: async () => {
+      const qs = new URLSearchParams();
+      if (searchQuery.trim()) qs.set('q', searchQuery.trim());
+      if (chatFilter !== 'all') qs.set('filter', chatFilter);
+      if (contactTypeTab !== 'all') qs.set('type', contactTypeTab);
+      const queryStr = qs.toString() ? `?${qs.toString()}` : '';
+      return apiFetch<Customer[]>(`/api/chats${queryStr}`);
+    },
+    refetchInterval: 5000,
+  });
 
-  async function loadThread(id: number, tq = threadSearch) {
-    const qs = tq.trim() ? `?q=${encodeURIComponent(tq.trim())}` : '';
-    const data = await apiFetch<{ customer: Customer; messages: ChatMessage[] }>(`/api/chats/${id}/messages${qs}`);
-    setActiveCustomer(data.customer);
-    setMessages(data.messages);
-    const edits: Record<number, string> = {};
-    data.messages.forEach((m) => {
-      if (m.status === 'draft') edits[m.id] = m.body;
+  const archiveStatsQuery = useQuery({
+    queryKey: ['archive-stats'],
+    queryFn: () => apiFetch<ArchiveStats>('/api/archive/stats'),
+    refetchInterval: 10000,
+  });
+
+  const catalogQuery = useQuery({
+    queryKey: ['catalog'],
+    queryFn: () => apiFetch<CatalogItem[]>('/api/catalog'),
+    staleTime: 15000,
+  });
+
+  const threadQuery = useQuery({
+    queryKey: ['chat-thread', selectedId, threadSearch.trim()],
+    queryFn: async () => {
+      const qs = threadSearch.trim() ? `?q=${encodeURIComponent(threadSearch.trim())}` : '';
+      return apiFetch<{ customer: Customer; messages: ChatMessage[] }>(`/api/chats/${selectedId}/messages${qs}`);
+    },
+    enabled: Boolean(selectedId),
+    refetchInterval: 4500,
+  });
+
+  // P2-6: Guarantee newest-first ordering across both server & phone
+  const chats = useMemo(() => {
+    const list = [...(chatsQuery.data || [])];
+    list.sort((a, b) => {
+      const ta = parseStoreDate(a.last_message_at || a.updated_at || a.created_at)?.getTime() || 0;
+      const tb = parseStoreDate(b.last_message_at || b.updated_at || b.created_at)?.getTime() || 0;
+      return tb - ta || b.id - a.id;
     });
-    setDraftEdits(edits);
+    return list;
+  }, [chatsQuery.data]);
+
+  const archiveStats = archiveStatsQuery.data || null;
+  const catalogItems = catalogQuery.data || [];
+  const activeCustomer = threadQuery.data?.customer || null;
+  const messages = threadQuery.data?.messages || [];
+
+  // Auto-select first chat on wide desktop screens only (on mobile < 1024px show list first per P2-7)
+  useEffect(() => {
+    if (!selectedId && chats.length > 0 && typeof window !== 'undefined' && window.innerWidth >= 1024) {
+      setSelectedId(chats[0].id);
+    }
+  }, [chats, selectedId]);
+
+  // P2-2: Populate draft text ONLY for newly arrived draft IDs — NEVER clobber a draft the user is actively editing!
+  useEffect(() => {
+    if (!messages.length) return;
+    setDraftEdits((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const m of messages) {
+        if (m.status === 'draft' && next[m.id] === undefined) {
+          next[m.id] = m.body;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [messages]);
+
+  // Clear unread badge on the sidebar immediately after opening a thread
+  useEffect(() => {
+    if (selectedId && threadQuery.isSuccess) {
+      chatsQuery.refetch().catch(() => {});
+    }
+  }, [selectedId, threadQuery.isSuccess]);
+
+  // P2-2: Smart auto-scroll — scroll on thread switch or when new messages arrive AND user is already near bottom
+  useEffect(() => {
+    const switchedThread = prevThreadIdRef.current !== selectedId;
+    const grew = messages.length > prevMsgCountRef.current;
+    prevThreadIdRef.current = selectedId;
+    prevMsgCountRef.current = messages.length;
+
+    if (!threadSearch.trim() && (switchedThread || (grew && isNearBottomRef.current))) {
+      if (switchedThread) isNearBottomRef.current = true;
+      endRef.current?.scrollIntoView({ behavior: switchedThread ? 'auto' : 'smooth' });
+    }
+  }, [messages.length, selectedId, threadSearch]);
+
+  function handleFeedScroll() {
+    const el = feedRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    isNearBottomRef.current = distanceFromBottom < 120;
   }
 
-  useEffect(() => {
-    apiFetch<CatalogItem[]>('/api/catalog').then(setCatalogItems).catch(() => {});
-  }, []);
-
-  useEffect(() => {
-    loadChats(searchQuery, chatFilter, contactTypeTab);
-    const t = setInterval(() => loadChats(searchQuery, chatFilter, contactTypeTab), 6000);
-    return () => clearInterval(t);
-  }, [searchQuery, chatFilter, contactTypeTab]);
-
-  useEffect(() => {
-    if (selectedId) loadThread(selectedId, threadSearch);
-  }, [selectedId, threadSearch]);
-
-  useEffect(() => {
-    if (!threadSearch.trim()) {
-      endRef.current?.scrollIntoView({ behavior: 'smooth' });
-    }
-  }, [messages.length, selectedId]);
-
-  const [sendFeedback, setSendFeedback] = useState<string>('');
-  const [retryingId, setRetryingId] = useState<number | null>(null);
+  function handleRefreshAll() {
+    chatsQuery.refetch();
+    archiveStatsQuery.refetch();
+    if (selectedId) threadQuery.refetch();
+  }
 
   async function handleSendManual(e: React.FormEvent) {
     e.preventDefault();
-    if (!selectedId || !replyText.trim()) return;
+    if (!selectedId || !replyText.trim() || sending) return;
     const text = replyText.trim();
     setSending(true);
-    setSendFeedback('');
     try {
       const res = await apiFetch(`/api/chats/${selectedId}/send`, {
         method: 'POST',
         body: JSON.stringify({ body: text }),
       });
       setReplyText('');
+      isNearBottomRef.current = true;
       if (!res?.delivery?.delivered) {
-        setSendFeedback('تعذر الإرسال المباشر لأن واتساب غير متصل حالياً — يمكنك الضغط على «إعادة الإرسال» أو «فتح في واتساب يدوياً» أسفل الرسالة.');
+        notify(
+          'warn',
+          'تعذر الإرسال المباشر لأن واتساب غير متصل حالياً — بقيت الرسالة ظاهرة مع زر «إعادة الإرسال».'
+        );
+      } else {
+        notify('success', 'تم إرسال الرسالة للزبونة ✓');
       }
-      await loadThread(selectedId);
-      await loadChats();
+      invalidateStoreQueries();
+      onGlobalRefresh();
     } catch (err: any) {
-      setSendFeedback(err?.message || 'فشل إرسال الرسالة');
+      notify('error', err?.message || 'فشل إرسال الرسالة');
     } finally {
       setSending(false);
     }
   }
 
   async function handleSendViaWhatsAppApp() {
-    if (!selectedId || !replyText.trim() || !activeCustomer?.phone) return;
+    if (!selectedId || !replyText.trim() || !activeCustomer?.phone || sending) return;
     const text = replyText.trim();
     setSending(true);
-    setSendFeedback('');
     try {
       await apiFetch(`/api/chats/${selectedId}/send`, {
         method: 'POST',
         body: JSON.stringify({ body: text, manualLaunch: true }),
       });
       setReplyText('');
+      isNearBottomRef.current = true;
       openWhatsAppDirect(activeCustomer.phone, text);
-      await loadThread(selectedId);
-      await loadChats();
+      notify('info', 'تم فتح واتساب لإرسال الرسالة يدوياً وسُجّلت «بانتظار الإرسال اليدوي»');
+      invalidateStoreQueries();
+    } catch (err: any) {
+      notify('error', err?.message || 'تعذر تجهيز الرسالة لواتساب');
     } finally {
       setSending(false);
     }
   }
 
   async function handleApproveDraft(msgId: number, manualLaunch = false) {
-    setSendFeedback('');
-    const finalBody = draftEdits[msgId] ?? messages.find((m) => m.id === msgId)?.body ?? '';
-    const res = await apiFetch(`/api/messages/${msgId}/approve`, {
-      method: 'POST',
-      body: JSON.stringify({ body: finalBody, manualLaunch }),
-    });
-    if (manualLaunch && activeCustomer?.phone && finalBody) {
-      openWhatsAppDirect(activeCustomer.phone, finalBody);
-    } else if (!res?.delivery?.delivered) {
-      setSendFeedback('فشل الإرسال المباشر لعدم اتصال واتساب — بقيت الرسالة ظاهرة مع زر «إعادة الإرسال».');
+    if (busyMsgId === msgId) return;
+    setBusyMsgId(msgId);
+    try {
+      const finalBody = draftEdits[msgId] ?? messages.find((m) => m.id === msgId)?.body ?? '';
+      const res = await apiFetch(`/api/messages/${msgId}/approve`, {
+        method: 'POST',
+        body: JSON.stringify({ body: finalBody, manualLaunch }),
+      });
+      setDraftEdits((prev) => {
+        const next = { ...prev };
+        delete next[msgId];
+        return next;
+      });
+      if (manualLaunch && activeCustomer?.phone && finalBody) {
+        openWhatsAppDirect(activeCustomer.phone, finalBody);
+        notify('info', 'تم فتح الرد في واتساب وسُجّل بانتظار الإرسال اليدوي');
+      } else if (!res?.delivery?.delivered) {
+        notify('warn', 'فشل الإرسال المباشر لعدم اتصال واتساب — بقيت الرسالة ظاهرة مع زر «إعادة الإرسال».');
+      } else {
+        notify('success', 'تم اعتماد وإرسال الرد بنجاح ✓');
+      }
+      invalidateStoreQueries();
+      onGlobalRefresh();
+    } catch (err: any) {
+      notify('error', err?.message || 'تعذر اعتماد المسودة');
+    } finally {
+      setBusyMsgId(null);
     }
-    if (selectedId) await loadThread(selectedId);
-    await loadChats();
-    onGlobalRefresh();
   }
 
   async function handleRetryMessage(msgId: number) {
+    if (retryingId === msgId) return;
     setRetryingId(msgId);
-    setSendFeedback('');
     try {
       const res = await apiFetch(`/api/messages/${msgId}/retry`, { method: 'POST' });
       if (!res?.delivery?.delivered) {
-        setSendFeedback(res?.delivery?.error || 'لا يزال واتساب غير متصل — تحقق من حالة الربط ثم أعد المحاولة.');
+        notify('warn', res?.delivery?.error || 'لا يزال واتساب غير متصل — تحقق من حالة الربط ثم أعد المحاولة.');
+      } else {
+        notify('success', 'تمت إعادة إرسال الرسالة بنجاح ✓');
       }
-      if (selectedId) await loadThread(selectedId);
-      await loadChats();
+      invalidateStoreQueries();
       onGlobalRefresh();
     } catch (err: any) {
-      setSendFeedback(err?.message || 'فشلت إعادة الإرسال');
+      notify('error', err?.message || 'فشلت إعادة الإرسال');
     } finally {
       setRetryingId(null);
     }
   }
 
   async function handleRejectDraft(msgId: number) {
-    await apiFetch(`/api/messages/${msgId}/reject`, { method: 'POST' });
-    if (selectedId) await loadThread(selectedId);
-    await loadChats();
-    onGlobalRefresh();
+    if (busyMsgId === msgId) return;
+    setBusyMsgId(msgId);
+    try {
+      await apiFetch(`/api/messages/${msgId}/reject`, { method: 'POST' });
+      setDraftEdits((prev) => {
+        const next = { ...prev };
+        delete next[msgId];
+        return next;
+      });
+      notify('info', 'تم تجاهل المسودة');
+      invalidateStoreQueries();
+      onGlobalRefresh();
+    } catch (err: any) {
+      notify('error', err?.message || 'تعذر تجاهل المسودة');
+    } finally {
+      setBusyMsgId(null);
+    }
   }
 
   async function toggleCustomerAi() {
-    if (!activeCustomer) return;
-    await apiFetch(`/api/customers/${activeCustomer.id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ ai_enabled: !activeCustomer.ai_enabled }),
-    });
-    await loadThread(activeCustomer.id);
-    await loadChats();
+    if (!activeCustomer || busyHeader) return;
+    setBusyHeader(true);
+    try {
+      const nextEnabled = !activeCustomer.ai_enabled;
+      await apiFetch(`/api/customers/${activeCustomer.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ ai_enabled: nextEnabled, needs_human: nextEnabled ? 0 : activeCustomer.needs_human }),
+      });
+      notify('success', nextEnabled ? 'تم تفعيل البوت لهذه المحادثة ✓' : 'تم إيقاف البوت مؤقتاً (تدخل يدوي)');
+      invalidateStoreQueries();
+    } catch (err: any) {
+      notify('error', err?.message || 'تعذر تحديث حالة البوت');
+    } finally {
+      setBusyHeader(false);
+    }
   }
 
   async function changeContactType(nextType: 'customer' | 'supplier' | 'other') {
-    if (!activeCustomer) return;
-    await apiFetch(`/api/customers/${activeCustomer.id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ contact_type: nextType }),
-    });
-    await loadThread(activeCustomer.id);
-    await loadChats();
-    onGlobalRefresh();
+    if (!activeCustomer || busyHeader) return;
+    setBusyHeader(true);
+    try {
+      await apiFetch(`/api/customers/${activeCustomer.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ contact_type: nextType }),
+      });
+      notify('success', `تم التصنيف إلى: ${CONTACT_TYPE_META[nextType].label} ✓`);
+      invalidateStoreQueries();
+      onGlobalRefresh();
+    } catch (err: any) {
+      notify('error', err?.message || 'تعذر تغيير التصنيف');
+    } finally {
+      setBusyHeader(false);
+    }
   }
 
   async function handleSimulateSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (!simBody.trim() && !simFile) return;
+    if ((!simBody.trim() && !simFile) || simLoading) return;
     setSimLoading(true);
     try {
       const fd = new FormData();
@@ -281,12 +398,15 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
       setSimBody('');
       setSimFile(null);
       setShowSim(false);
-      await loadChats();
+      notify('success', 'تم تسجيل وتحليل الرسالة بنجاح ✓');
+      invalidateStoreQueries();
       if (res.customer?.id) {
         setSelectedId(res.customer.id);
-        await loadThread(res.customer.id);
+        setMobileShowThread(true);
       }
       onGlobalRefresh();
+    } catch (err: any) {
+      notify('error', err?.message || 'تعذر تسجيل الرسالة');
     } finally {
       setSimLoading(false);
     }
@@ -296,24 +416,26 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
     setImportFile(file);
     setImportSenders([]);
     setImportPreviewCount(null);
-    setImportNotice('');
     if (!file) return;
-    const fd = new FormData();
-    fd.append('file', file);
-    fd.append('previewOnly', 'true');
-    const preview = await apiFetch('/api/chats/import', { method: 'POST', body: fd });
-    setImportSenders(preview.senders || []);
-    setImportPreviewCount(preview.totalCount ?? 0);
-    if (!importName && preview.senders?.length === 1) {
-      setImportName(preview.senders[0].name);
+    try {
+      const fd = new FormData();
+      fd.append('file', file);
+      fd.append('previewOnly', 'true');
+      const preview = await apiFetch('/api/chats/import', { method: 'POST', body: fd });
+      setImportSenders(preview.senders || []);
+      setImportPreviewCount(preview.totalCount ?? 0);
+      if (!importName && preview.senders?.length === 1) {
+        setImportName(preview.senders[0].name);
+      }
+    } catch (err: any) {
+      notify('error', err?.message || 'تعذر قراءة ملف الدردشة');
     }
   }
 
   async function handleImportSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (!importFile) return;
+    if (!importFile || importLoading) return;
     setImportLoading(true);
-    setImportNotice('');
     try {
       const fd = new FormData();
       fd.append('file', importFile);
@@ -322,22 +444,19 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
       fd.append('ownerName', importOwnerName);
       if (importContactType !== 'auto') fd.append('contact_type', importContactType);
       const res = await apiFetch('/api/chats/import', { method: 'POST', body: fd });
-      setImportNotice(`تم أرشفة ${res.importedCount} رسالة بنجاح (تخطي ${res.skippedCount} مكررة) ✓`);
-      await loadChats();
+      notify('success', `تم أرشفة ${res.importedCount} رسالة بنجاح (تخطي ${res.skippedCount} مكررة) ✓`);
+      invalidateStoreQueries();
       if (res.customer?.id) {
         setSelectedId(res.customer.id);
-        await loadThread(res.customer.id);
+        setMobileShowThread(true);
       }
       onGlobalRefresh();
-      setTimeout(() => {
-        setShowImport(false);
-        setImportFile(null);
-        setImportSenders([]);
-        setImportPreviewCount(null);
-        setImportNotice('');
-      }, 1200);
+      setShowImport(false);
+      setImportFile(null);
+      setImportSenders([]);
+      setImportPreviewCount(null);
     } catch (err: any) {
-      setImportNotice(err.message || 'تعذر استيراد الملف');
+      notify('error', err.message || 'تعذر استيراد الملف');
     } finally {
       setImportLoading(false);
     }
@@ -345,38 +464,56 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
 
   async function handleApplyRedPriceToQuoted(itemId: number, draftMsgId: number, alsoConfirm = false) {
     const red = Number(quickRedVal);
-    if (!red || red <= 0) return;
-    const updated = await apiFetch(`/api/order-items/${itemId}`, {
-      method: 'PATCH',
-      body: JSON.stringify({
-        red_price_sar: red,
-        ...(alsoConfirm ? { status: 'confirmed' } : {}),
-      }),
-    });
-    const newReply = alsoConfirm
-      ? `تم اعتماد وإضافة *${updated.title}* إلى سلتك يا غالية ✅🌸\n❤️ السعر الأحمر: ${updated.red_price_sar} ر.س\n💵 السعر النهائي شامل العمولة والشحن: *${fmtSar(updated.unit_sell_sar)} (${fmtYer(updated.unit_sell_yer)})*`
-      : `أهلاً بكِ يا غالية 🌸\n🛍️ المنتج: ${updated.title}\n❤️ السعر الأحمر: ${updated.red_price_sar} ر.س\n💰 السعر النهائي شامل العمولة والشحن: *${fmtSar(updated.unit_sell_sar)} (${fmtYer(updated.unit_sell_yer)})*\n\nإذا تحبي أضيفه لسلتك ردي بـ *«اعتمدي»* مع المقاس واللون ✨`;
-    setDraftEdits((prev) => ({ ...prev, [draftMsgId]: newReply }));
-    setPricingItemId(null);
-    setQuickRedVal('');
-    if (alsoConfirm) onGlobalRefresh();
+    if (!red || red <= 0 || busyMsgId === draftMsgId) return;
+    setBusyMsgId(draftMsgId);
+    try {
+      const updated = await apiFetch(`/api/order-items/${itemId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          red_price_sar: red,
+          ...(alsoConfirm ? { status: 'confirmed' } : {}),
+        }),
+      });
+      const newReply = alsoConfirm
+        ? `تم اعتماد وإضافة *${updated.title}* إلى سلتك يا غالية ✅🌸\n❤️ السعر الأحمر: ${updated.red_price_sar} ر.س\n💵 السعر النهائي شامل العمولة والشحن: *${fmtSar(updated.unit_sell_sar)} (${fmtYer(updated.unit_sell_yer)})*`
+        : `أهلاً بكِ يا غالية 🌸\n🛍️ المنتج: ${updated.title}\n❤️ السعر الأحمر: ${updated.red_price_sar} ر.س\n💰 السعر النهائي شامل العمولة والشحن: *${fmtSar(updated.unit_sell_sar)} (${fmtYer(updated.unit_sell_yer)})*\n\nإذا تحبي أضيفه لسلتك ردي بـ *«اعتمدي»* مع المقاس واللون ✨`;
+      setDraftEdits((prev) => ({ ...prev, [draftMsgId]: newReply }));
+      setPricingItemId(null);
+      setQuickRedVal('');
+      notify('success', alsoConfirm ? 'تم التسعير وإضافة القطعة للسلة ✓' : 'تم تحديث السعر في المسودة ✓');
+      invalidateStoreQueries();
+      if (alsoConfirm) onGlobalRefresh();
+    } catch (err: any) {
+      notify('error', err?.message || 'تعذر تطبيق السعر');
+    } finally {
+      setBusyMsgId(null);
+    }
   }
 
   async function handleApplyCatalogToQuoted(itemId: number, draftMsgId: number, alsoConfirm = false) {
     const catalogId = selectedCatalogByItem[itemId];
-    if (!catalogId) return;
-    const updated = await apiFetch(`/api/order-items/${itemId}`, {
-      method: 'PATCH',
-      body: JSON.stringify({
-        catalog_item_id: Number(catalogId),
-        ...(alsoConfirm ? { status: 'confirmed' } : {}),
-      }),
-    });
-    const newReply = alsoConfirm
-      ? `تم اعتماد وإضافة *${updated.title}* (${updated.supplier_name}) إلى سلتك ✅🌸\n💵 السعر: *${fmtSar(updated.unit_sell_sar)} (${fmtYer(updated.unit_sell_yer)})*`
-      : `أهلاً بكِ يا غالية 🌸\n🛍️ ${updated.title} (${updated.supplier_name})\n💰 السعر: *${fmtSar(updated.unit_sell_sar)} (${fmtYer(updated.unit_sell_yer)})*\n\nإذا تحبي أضيفه لسلتك ردي بـ *«اعتمدي»* فوراً ✨`;
-    setDraftEdits((prev) => ({ ...prev, [draftMsgId]: newReply }));
-    if (alsoConfirm) onGlobalRefresh();
+    if (!catalogId || busyMsgId === draftMsgId) return;
+    setBusyMsgId(draftMsgId);
+    try {
+      const updated = await apiFetch(`/api/order-items/${itemId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          catalog_item_id: Number(catalogId),
+          ...(alsoConfirm ? { status: 'confirmed' } : {}),
+        }),
+      });
+      const newReply = alsoConfirm
+        ? `تم اعتماد وإضافة *${updated.title}* (${updated.supplier_name}) إلى سلتك ✅🌸\n💵 السعر: *${fmtSar(updated.unit_sell_sar)} (${fmtYer(updated.unit_sell_yer)})*`
+        : `أهلاً بكِ يا غالية 🌸\n🛍️ ${updated.title} (${updated.supplier_name})\n💰 السعر: *${fmtSar(updated.unit_sell_sar)} (${fmtYer(updated.unit_sell_yer)})*\n\nإذا تحبي أضيفه لسلتك ردي بـ *«اعتمدي»* فوراً ✨`;
+      setDraftEdits((prev) => ({ ...prev, [draftMsgId]: newReply }));
+      notify('success', 'تم تطبيق سعر الكتالوج وتحديث الرد ✓');
+      invalidateStoreQueries();
+      if (alsoConfirm) onGlobalRefresh();
+    } catch (err: any) {
+      notify('error', err?.message || 'تعذر تطبيق منتج الكتالوج');
+    } finally {
+      setBusyMsgId(null);
+    }
   }
 
   async function handleAnalyzeMessageImage(msgId: number) {
@@ -387,11 +524,12 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
         body: JSON.stringify({ messageId: msgId }),
       });
       setImageInsights((prev) => ({ ...prev, [msgId]: res }));
-      // If there's a draft right below this image and Gemini extracted a visible price, offer quick fill
       const nextDraft = messages.find((m) => m.id > msgId && m.status === 'draft');
       if (nextDraft && res.suggestedReply && res.pricing) {
         setDraftEdits((prev) => ({ ...prev, [nextDraft.id]: res.suggestedReply }));
       }
+    } catch (err: any) {
+      notify('error', err?.message || 'تعذر تحليل الصورة');
     } finally {
       setAnalyzingMsgId(null);
     }
@@ -468,17 +606,21 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <PageRefreshBar
+            updatedAt={Math.max(chatsQuery.dataUpdatedAt || 0, threadQuery.dataUpdatedAt || 0)}
+            isFetching={chatsQuery.isFetching || threadQuery.isFetching}
+            onRefresh={handleRefreshAll}
+          />
           <button
-            onClick={() => {
-              setImportNotice('');
-              setShowImport(true);
-            }}
+            type="button"
+            onClick={() => setShowImport(true)}
             className="flex items-center gap-1.5 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 px-3.5 py-2 rounded-xl text-xs font-bold shadow-xs cursor-pointer"
           >
             <Upload className="w-4 h-4 text-rose-600" />
-            استيراد محادثة واتساب (.txt)
+            استيراد محادثة (.txt)
           </button>
           <button
+            type="button"
             onClick={() => {
               if (activeCustomer) {
                 setSimName(activeCustomer.name);
@@ -493,16 +635,6 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
           >
             <Plus className="w-4 h-4" />
             تسجيل رسالة / طلب
-          </button>
-          <button
-            onClick={() => {
-              loadChats();
-              if (selectedId) loadThread(selectedId);
-            }}
-            className="p-2 rounded-xl bg-white border border-slate-200 hover:bg-slate-50 text-slate-600 cursor-pointer"
-            title="تحديث"
-          >
-            <RefreshCw className="w-4 h-4" />
           </button>
         </div>
       </div>
@@ -543,10 +675,14 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
         </div>
       )}
 
-      {/* Main Chat Container */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden min-h-[620px]">
+      {/* Main Chat Container (P2-7: Mobile Master-Detail list first, then full-screen thread with Back button) */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden min-h-[600px]">
         {/* Customers Chat Sidebar */}
-        <div className="lg:col-span-4 border-b lg:border-b-0 lg:border-l border-slate-200 flex flex-col max-h-[660px]">
+        <div
+          className={`${
+            mobileShowThread ? 'hidden lg:flex' : 'flex'
+          } lg:col-span-4 border-b lg:border-b-0 lg:border-l border-slate-200 flex-col max-h-[680px]`}
+        >
           <div className="p-3 border-b border-slate-100 bg-slate-50/70 space-y-2">
             {/* Contact Classification Tabs */}
             <div className="grid grid-cols-4 gap-1 bg-slate-200/70 p-1 rounded-xl">
@@ -599,6 +735,7 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
               ))}
             </div>
           </div>
+
           <div className="flex-1 overflow-y-auto custom-scroll divide-y divide-slate-100">
             {chats.length === 0 && (
               <div className="p-8 text-center text-xs text-slate-400">
@@ -608,26 +745,42 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
             {chats.map((c) => {
               const cType = c.contact_type || 'customer';
               const meta = CONTACT_TYPE_META[cType];
+              const unread = Number(c.unread_count || 0);
               return (
                 <button
                   key={c.id}
+                  type="button"
                   onClick={() => {
                     setSelectedId(c.id);
                     setThreadSearch('');
+                    setMobileShowThread(true);
                   }}
                   className={`w-full text-right p-3.5 transition flex items-start gap-3 cursor-pointer ${
                     selectedId === c.id ? 'bg-rose-50/80' : 'hover:bg-slate-50'
                   }`}
                 >
                   <div
-                    className={`w-10 h-10 rounded-full bg-gradient-to-br ${meta.avatarClass} text-white font-bold text-sm flex items-center justify-center shrink-0`}
+                    className={`w-10 h-10 rounded-full bg-gradient-to-br ${meta.avatarClass} text-white font-bold text-sm flex items-center justify-center shrink-0 relative`}
                   >
                     {cType === 'customer' && c.bag_number ? `#${c.bag_number}` : cType === 'supplier' ? <Store className="w-4 h-4" /> : '💬'}
+                    {unread > 0 && (
+                      <span
+                        className="absolute -top-1 -left-1 min-w-[20px] h-5 px-1 rounded-full bg-emerald-600 text-white text-[10px] font-extrabold flex items-center justify-center border-2 border-white"
+                        title="رسائل غير مقروءة"
+                      >
+                        {unread > 99 ? '99+' : unread}
+                      </span>
+                    )}
                   </div>
                   <div className="flex-1 min-w-0">
                     <div className="flex items-center justify-between gap-1.5">
                       <span className="font-bold text-sm text-slate-900 truncate">{c.name}</span>
                       <div className="flex items-center gap-1 shrink-0">
+                        {Boolean(c.needs_human) && (
+                          <span className="bg-rose-600 text-white text-[10px] font-extrabold px-1.5 py-0.5 rounded-full">
+                            🙋 تطلبك
+                          </span>
+                        )}
                         <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded-full border ${meta.badgeClass}`}>
                           {meta.shortLabel}
                         </span>
@@ -646,10 +799,17 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
                     <div className="text-xs text-slate-500 truncate mt-0.5">
                       {c.last_message || c.phone || 'محادثة واتساب'}
                     </div>
-                    <div className="flex items-center gap-2 mt-1 text-[10px] text-slate-400">
-                      <span>{c.phone || 'بدون رقم ظاهر بعد'}</span>
-                      {Number(c.total_messages || 0) > 0 && <span>• {c.total_messages} رسالة</span>}
-                      {cType === 'customer' && !c.ai_enabled && <span className="text-amber-600 font-bold">• البوت متوقف</span>}
+                    <div className="flex items-center justify-between gap-2 mt-1 text-[10px] text-slate-400">
+                      <span className="truncate">
+                        {c.phone || 'بدون رقم ظاهر بعد'}
+                        {Number(c.total_messages || 0) > 0 && ` • ${c.total_messages} رسالة`}
+                        {cType === 'customer' && !c.ai_enabled && (
+                          <span className="text-amber-600 font-bold"> • البوت متوقف</span>
+                        )}
+                      </span>
+                      {c.last_message_at && (
+                        <span className="shrink-0">{formatLocalDateTimeDisplay(c.last_message_at)}</span>
+                      )}
                     </div>
                   </div>
                 </button>
@@ -659,19 +819,33 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
         </div>
 
         {/* Active Conversation Panel */}
-        <div className="lg:col-span-8 flex flex-col max-h-[660px] bg-[#f7f4f2]">
+        <div
+          className={`${
+            mobileShowThread ? 'flex' : 'hidden lg:flex'
+          } lg:col-span-8 flex-col max-h-[680px] min-h-[540px] bg-[#f7f4f2]`}
+        >
           {!activeCustomer ? (
-            <div className="flex-1 flex items-center justify-center text-slate-400 text-sm">
+            <div className="flex-1 flex items-center justify-center text-slate-400 text-sm p-6 text-center">
               اختاري محادثة من القائمة
             </div>
           ) : (
             <>
               {/* Chat Header */}
               <div className="p-3.5 bg-white border-b border-slate-200 space-y-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-3">
+                <div className="flex flex-wrap items-center justify-between gap-2.5">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    {/* P2-7: Mobile Back Button */}
+                    <button
+                      type="button"
+                      onClick={() => setMobileShowThread(false)}
+                      className="lg:hidden inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-extrabold cursor-pointer shrink-0"
+                    >
+                      <ArrowRight className="w-4 h-4" />
+                      رجوع للقائمة
+                    </button>
+
                     <div
-                      className={`w-10 h-10 rounded-full font-extrabold flex items-center justify-center ${
+                      className={`w-10 h-10 rounded-full font-extrabold flex items-center justify-center shrink-0 ${
                         (activeCustomer.contact_type || 'customer') === 'supplier'
                           ? 'bg-purple-100 text-purple-700'
                           : (activeCustomer.contact_type || 'customer') === 'other'
@@ -685,9 +859,9 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
                         ? <Store className="w-5 h-5" />
                         : '💬'}
                     </div>
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <span className="font-bold text-slate-900 text-sm">{activeCustomer.name}</span>
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-bold text-slate-900 text-sm truncate">{activeCustomer.name}</span>
                         <span
                           className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
                             CONTACT_TYPE_META[activeCustomer.contact_type || 'customer'].badgeClass
@@ -724,8 +898,10 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
                     )}
                     {(activeCustomer.contact_type || 'customer') === 'customer' && (
                       <button
+                        type="button"
+                        disabled={busyHeader}
                         onClick={toggleCustomerAi}
-                        className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
+                        className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer disabled:opacity-50 ${
                           activeCustomer.ai_enabled
                             ? 'bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100'
                             : 'bg-amber-50 text-amber-700 border border-amber-200 hover:bg-amber-100'
@@ -747,6 +923,23 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
                   </div>
                 </div>
 
+                {Boolean(activeCustomer.needs_human) && (
+                  <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-900 text-xs font-bold flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5">
+                      <UserCheck className="w-4 h-4 text-rose-600 shrink-0" />
+                      الزبونة طلبت التحدث معكِ مباشرة — تم إيقاف البوت تلقائياً لهذه المحادثة.
+                    </span>
+                    <button
+                      type="button"
+                      disabled={busyHeader}
+                      onClick={toggleCustomerAi}
+                      className="bg-white border border-rose-200 text-rose-700 px-2.5 py-1 rounded-lg text-[11px] font-extrabold cursor-pointer shrink-0"
+                    >
+                      إعادة تشغيل البوت
+                    </button>
+                  </div>
+                )}
+
                 {/* 1-Click Manual Contact Classification Bar */}
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-100">
                   <div className="flex flex-wrap items-center gap-1.5">
@@ -757,8 +950,9 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
                         <button
                           key={ct}
                           type="button"
+                          disabled={busyHeader}
                           onClick={() => changeContactType(ct)}
-                          className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition cursor-pointer ${
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition cursor-pointer disabled:opacity-50 ${
                             activeType
                               ? ct === 'customer'
                                 ? 'bg-rose-600 text-white border-rose-600'
@@ -796,7 +990,11 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
               </div>
 
               {/* Messages Feed */}
-              <div className="flex-1 overflow-y-auto custom-scroll p-4 space-y-3">
+              <div
+                ref={feedRef}
+                onScroll={handleFeedScroll}
+                className="flex-1 overflow-y-auto custom-scroll p-4 space-y-3"
+              >
                 {messages.map((m) => {
                   const isIn = m.direction === 'in';
                   const isDraft = m.status === 'draft';
@@ -814,7 +1012,7 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
                   return (
                     <div key={m.id} className={`flex ${isIn ? 'justify-start' : 'justify-end'}`}>
                       <div
-                        className={`max-w-[85%] rounded-2xl p-3.5 shadow-sm ${
+                        className={`max-w-[88%] rounded-2xl p-3.5 shadow-sm ${
                           isRevoked
                             ? isIn
                               ? 'bg-red-50 text-slate-800 rounded-tr-none border-2 border-red-200'
@@ -822,7 +1020,7 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
                             : isIn
                             ? 'bg-white text-slate-800 rounded-tr-none border border-slate-200/80'
                             : isDraft
-                            ? 'bg-amber-50 text-slate-800 border-2 border-amber-300 rounded-tl-none w-full max-w-[90%]'
+                            ? 'bg-amber-50 text-slate-800 border-2 border-amber-300 rounded-tl-none w-full max-w-[92%]'
                             : 'bg-emerald-600 text-white rounded-tl-none'
                         }`}
                       >
@@ -831,7 +1029,7 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
                           <span className="font-bold">
                             {isIn ? activeCustomer.name : isDraft ? 'مسودة رد ذكي (بانتظار موافقتك)' : m.is_ai ? 'البوت الذكي' : 'أنتِ'}
                           </span>
-                          <span>• {m.created_at?.slice(0, 16)}</span>
+                          <span>• {formatLocalDateTimeDisplay(m.created_at)}</span>
                           {Boolean(m.is_history) && (
                             <span className="px-1.5 py-0.2 rounded bg-black/10 text-[10px]">أرشيف</span>
                           )}
@@ -840,7 +1038,7 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
                         {isRevoked && (
                           <div className="mb-1.5 px-2 py-1 rounded-lg bg-red-600 text-white text-[10px] font-extrabold inline-flex items-center gap-1">
                             <AlertTriangle className="w-3 h-3" />
-                            حُذفت من واتساب — محفوظة بالأرشيف ({m.deleted_at?.slice(0, 16) || 'مؤرشفة'})
+                            حُذفت من واتساب — محفوظة بالأرشيف ({m.deleted_at ? formatLocalDateTimeDisplay(m.deleted_at) : 'مؤرشفة'})
                           </div>
                         )}
 
@@ -945,15 +1143,17 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
                                   />
                                   <button
                                     type="button"
+                                    disabled={busyMsgId === m.id}
                                     onClick={() => handleApplyRedPriceToQuoted(parsedAnalysis.quoted_item_id, m.id, false)}
-                                    className="bg-rose-600 text-white px-2.5 py-1.5 rounded-lg font-bold hover:bg-rose-700 cursor-pointer"
+                                    className="bg-rose-600 text-white px-2.5 py-1.5 rounded-lg font-bold hover:bg-rose-700 cursor-pointer disabled:opacity-50"
                                   >
                                     احسبي وحدّثي الرد
                                   </button>
                                   <button
                                     type="button"
+                                    disabled={busyMsgId === m.id}
                                     onClick={() => handleApplyRedPriceToQuoted(parsedAnalysis.quoted_item_id, m.id, true)}
-                                    className="bg-emerald-600 text-white px-2.5 py-1.5 rounded-lg font-bold hover:bg-emerald-700 cursor-pointer inline-flex items-center gap-1"
+                                    className="bg-emerald-600 text-white px-2.5 py-1.5 rounded-lg font-bold hover:bg-emerald-700 cursor-pointer inline-flex items-center gap-1 disabled:opacity-50"
                                   >
                                     <ShoppingCart className="w-3 h-3" />
                                     تسعير + للسلة
@@ -986,7 +1186,7 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
                                       </select>
                                       <button
                                         type="button"
-                                        disabled={!selectedCatalogByItem[parsedAnalysis.quoted_item_id]}
+                                        disabled={!selectedCatalogByItem[parsedAnalysis.quoted_item_id] || busyMsgId === m.id}
                                         onClick={() => handleApplyCatalogToQuoted(parsedAnalysis.quoted_item_id, m.id, true)}
                                         className="bg-purple-600 hover:bg-purple-700 text-white px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer disabled:opacity-40"
                                       >
@@ -1006,25 +1206,30 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
                             />
                             <div className="flex flex-wrap items-center gap-2">
                               <button
+                                type="button"
+                                disabled={busyMsgId === m.id}
                                 onClick={() => handleApproveDraft(m.id, false)}
-                                className="flex-1 flex items-center justify-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white py-2 px-3 rounded-xl text-xs font-bold cursor-pointer"
+                                className="flex-1 flex items-center justify-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white py-2 px-3 rounded-xl text-xs font-bold cursor-pointer disabled:opacity-50"
                               >
                                 <Check className="w-4 h-4" />
-                                اعتماد وإرسال للزبونة
+                                {busyMsgId === m.id ? 'جاري الإرسال...' : 'اعتماد وإرسال للزبونة'}
                               </button>
                               {activeCustomer.phone && (
                                 <button
                                   type="button"
+                                  disabled={busyMsgId === m.id}
                                   onClick={() => handleApproveDraft(m.id, true)}
-                                  className="px-3 py-2 bg-white border border-emerald-300 text-emerald-800 hover:bg-emerald-50 rounded-xl text-xs font-bold cursor-pointer"
+                                  className="px-3 py-2 bg-white border border-emerald-300 text-emerald-800 hover:bg-emerald-50 rounded-xl text-xs font-bold cursor-pointer disabled:opacity-50"
                                   title="فتح في واتساب لإرسالها يدوياً"
                                 >
                                   إرسال يدوي بواتساب
                                 </button>
                               )}
                               <button
+                                type="button"
+                                disabled={busyMsgId === m.id}
                                 onClick={() => handleRejectDraft(m.id)}
-                                className="px-3 py-2 bg-white border border-red-200 text-red-600 hover:bg-red-50 rounded-xl text-xs font-bold cursor-pointer"
+                                className="px-3 py-2 bg-white border border-red-200 text-red-600 hover:bg-red-50 rounded-xl text-xs font-bold cursor-pointer disabled:opacity-50"
                               >
                                 <X className="w-4 h-4" />
                               </button>
@@ -1095,15 +1300,6 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
                 <div ref={endRef} />
               </div>
 
-              {sendFeedback && (
-                <div className="px-3.5 py-2 bg-amber-50 border-t border-amber-200 text-amber-950 text-xs font-bold flex items-center justify-between gap-2">
-                  <span>{sendFeedback}</span>
-                  <button type="button" onClick={() => setSendFeedback('')} className="cursor-pointer opacity-70 hover:opacity-100">
-                    <X className="w-4 h-4" />
-                  </button>
-                </div>
-              )}
-
               {/* Manual Reply Bar */}
               <form onSubmit={handleSendManual} className="p-3 bg-white border-t border-slate-200 flex items-center gap-2">
                 <input
@@ -1119,7 +1315,7 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
                   className="bg-rose-600 hover:bg-rose-700 text-white px-4 py-2.5 rounded-xl text-sm font-bold flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
                 >
                   <Send className="w-4 h-4" />
-                  إرسال
+                  {sending ? 'جاري...' : 'إرسال'}
                 </button>
                 {activeCustomer.phone && (
                   <button
@@ -1163,7 +1359,7 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
           <div className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl space-y-4">
             <div className="flex items-center justify-between">
               <h3 className="font-extrabold text-slate-900">استيراد محادثة واتساب محفوظة (.txt)</h3>
-              <button onClick={() => setShowImport(false)} className="text-slate-400 hover:text-slate-600 cursor-pointer">
+              <button type="button" onClick={() => setShowImport(false)} className="text-slate-400 hover:text-slate-600 cursor-pointer">
                 <X className="w-5 h-5" />
               </button>
             </div>
@@ -1197,7 +1393,7 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
                 <div>
                   <label className="block text-xs font-bold text-slate-600 mb-1">اسم جهة الاتصال</label>
                   <input
-                    placeholder="مثلاً: هند أو تاجر التجميل"
+                    placeholder="مثلاً: اسم الزبونة أو التاجر"
                     value={importName}
                     onChange={(e) => setImportName(e.target.value)}
                     className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"
@@ -1253,12 +1449,6 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
                 </select>
               </div>
 
-              {importNotice && (
-                <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-bold">
-                  {importNotice}
-                </div>
-              )}
-
               <button
                 type="submit"
                 disabled={importLoading || !importFile}
@@ -1277,7 +1467,7 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
           <div className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl space-y-4">
             <div className="flex items-center justify-between">
               <h3 className="font-extrabold text-slate-900">تسجيل رسالة أو طلب زبونة</h3>
-              <button onClick={() => setShowSim(false)} className="text-slate-400 hover:text-slate-600 cursor-pointer">
+              <button type="button" onClick={() => setShowSim(false)} className="text-slate-400 hover:text-slate-600 cursor-pointer">
                 <X className="w-5 h-5" />
               </button>
             </div>

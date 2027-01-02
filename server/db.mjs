@@ -145,6 +145,7 @@ function ensureColumn(table, column, definition) {
 
 ensureColumn('customers', 'contact_type', "TEXT DEFAULT 'customer'");
 ensureColumn('customers', 'classification_source', "TEXT DEFAULT 'auto'");
+ensureColumn('customers', 'unread_count', 'INTEGER DEFAULT 0');
 ensureColumn('messages', 'media_name', "TEXT DEFAULT ''");
 ensureColumn('messages', 'media_mime', "TEXT DEFAULT ''");
 ensureColumn('messages', 'wa_msg_id', "TEXT DEFAULT ''");

@@ -2117,6 +2117,29 @@ export async function handleDemoRequest(url: string, options: RequestInit = {}):
       });
       return { ok: true };
     }
+    if (method === 'PATCH') {
+      return mutatePhoneStore((st) => {
+        const p = st.payments.find((x) => x.id === pid);
+        if (!p) throw new Error('الدفعة المالية غير موجودة');
+        const rate = Number(st.settings.sar_to_yer_rate || 530);
+        const curr = body.currency ? (body.currency === 'YER' ? 'YER' : 'SAR') : p.currency;
+        const amt =
+          body.amount !== undefined
+            ? Number(body.amount)
+            : curr === 'YER'
+            ? Number(p.amount_yer)
+            : Number(p.amount_sar);
+        if (!Number.isFinite(amt) || amt <= 0) throw new Error('يرجى إدخال مبلغ صحيح أكبر من صفر');
+        p.currency = curr;
+        p.original_amount = amt;
+        p.exchange_rate_used = rate;
+        p.amount_sar = curr === 'SAR' ? Number(amt.toFixed(2)) : Number((amt / rate).toFixed(2));
+        p.amount_yer = curr === 'YER' ? Math.round(amt) : Math.round(amt * rate);
+        if (body.method !== undefined) p.method = String(body.method);
+        if (body.note !== undefined) p.note = String(body.note);
+        return customerSummary(st, p.customer_id);
+      });
+    }
   }
 
   const custInvoice = pathname.match(/^\/api\/customers\/(\d+)\/send-invoice$/);
@@ -2449,25 +2472,44 @@ export async function handleDemoRequest(url: string, options: RequestInit = {}):
   }
 
   const batchPatch = pathname.match(/^\/api\/batches\/(\d+)$/);
-  if (batchPatch && method === 'PATCH') {
+  if (batchPatch) {
     const bid = Number(batchPatch[1]);
-    return mutatePhoneStore((st) => {
-      const b = st.batches.find((x) => x.id === bid);
-      if (!b) throw new Error('الدفعة غير موجودة');
-      if (body.status) b.status = body.status;
-      if (body.coupon_discount_sar !== undefined) b.coupon_discount_sar = Number(body.coupon_discount_sar);
-      if (body.extra_shipping_sar !== undefined) b.extra_shipping_sar = Number(body.extra_shipping_sar);
-      if (body.notes !== undefined) b.notes = String(body.notes);
-      if (body.propagateStatus && body.status) {
-        const nextItemStatus = body.status === 'completed' ? 'delivered' : body.status;
-        st.items
-          .filter((i) => i.batch_id === b.id && !['quoted', 'sorted', 'delivered', 'cancelled'].includes(i.status))
-          .forEach((i) => {
-            i.status = nextItemStatus;
-          });
-      }
-      return { ...b };
-    });
+    if (method === 'DELETE') {
+      await mutatePhoneStore((st) => {
+        st.items.forEach((i) => {
+          if (i.batch_id === bid) i.batch_id = null;
+        });
+        st.batches = st.batches.filter((b) => b.id !== bid);
+      });
+      return { ok: true };
+    }
+    if (method === 'PATCH') {
+      return mutatePhoneStore((st) => {
+        const b = st.batches.find((x) => x.id === bid);
+        if (!b) throw new Error('الدفعة غير موجودة');
+        if (body.name !== undefined && String(body.name).trim()) b.name = String(body.name).trim();
+        if (body.status) b.status = body.status;
+        if (body.coupon_discount_sar !== undefined) b.coupon_discount_sar = Number(body.coupon_discount_sar);
+        if (body.extra_shipping_sar !== undefined) b.extra_shipping_sar = Number(body.extra_shipping_sar);
+        if (body.notes !== undefined) b.notes = String(body.notes);
+        if (body.propagateStatus && body.status) {
+          if (body.status === 'completed') {
+            st.items
+              .filter((i) => i.batch_id === b.id && !['quoted', 'cancelled'].includes(i.status))
+              .forEach((i) => {
+                i.status = 'delivered';
+              });
+          } else {
+            st.items
+              .filter((i) => i.batch_id === b.id && !['quoted', 'sorted', 'delivered', 'cancelled'].includes(i.status))
+              .forEach((i) => {
+                i.status = body.status;
+              });
+          }
+        }
+        return { ...b };
+      });
+    }
   }
 
   if (pathname === '/api/sorter/lookup') {
