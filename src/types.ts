@@ -1,6 +1,19 @@
+export type WhatsAppConnectionState =
+  | 'disconnected'
+  | 'connecting'
+  | 'reconnecting'
+  | 'qr_ready'
+  | 'pairing_code_ready'
+  | 'connected'
+  | 'needs_relink'
+  | 'banned_temp'
+  | 'outdated';
+
 export interface WhatsAppStatus {
   provider: 'baileys' | 'cloud_api';
-  status: 'disconnected' | 'connecting' | 'qr_ready' | 'pairing_code_ready' | 'connected';
+  status: WhatsAppConnectionState;
+  statusLabelAr?: string;
+  hasSession?: boolean;
   qrDataUrl: string;
   pairingCode?: string;
   phoneInfo: { id: string; name: string } | null;
@@ -9,7 +22,6 @@ export interface WhatsAppStatus {
   lanUrls?: string[];
   engineReady?: boolean;
   engineName?: string;
-  notificationGranted?: boolean;
 }
 
 export interface OrderItem {
@@ -34,6 +46,7 @@ export interface OrderItem {
   unit_sell_yer: number;
   total_sell_sar: number;
   total_sell_yer: number;
+  exchange_rate_used?: number;
   status: 'quoted' | 'confirmed' | 'ordered' | 'shipping' | 'arrived' | 'sorted' | 'delivered' | 'cancelled';
   sorted_at: string | null;
   notes: string;
@@ -51,6 +64,8 @@ export interface Payment {
   amount_sar: number;
   amount_yer: number;
   currency: 'SAR' | 'YER';
+  original_amount?: number;
+  exchange_rate_used?: number;
   method: string;
   note: string;
   created_at: string;
@@ -79,6 +94,8 @@ export interface Customer {
   ai_enabled: number;
   contact_type?: 'customer' | 'supplier' | 'other';
   classification_source?: 'auto' | 'manual';
+  unread_count?: number;
+  needs_human?: number;
   created_at: string;
   updated_at: string;
   last_message?: string;
@@ -91,6 +108,17 @@ export interface Customer {
   payments?: Payment[];
   totals?: CustomerTotals;
 }
+
+export type MessageDeliveryStatus =
+  | 'received'
+  | 'pending'
+  | 'sent'
+  | 'delivered'
+  | 'read'
+  | 'failed'
+  | 'manual_pending'
+  | 'draft'
+  | 'rejected';
 
 export interface ChatMessage {
   id: number;
@@ -110,7 +138,8 @@ export interface ChatMessage {
   edit_history_json?: string;
   is_history?: number;
   ai_analysis_json: string;
-  status: 'received' | 'sent' | 'draft' | 'rejected';
+  status: MessageDeliveryStatus;
+  send_error?: string;
   is_ai: number;
   created_at: string;
   customer_name?: string;
@@ -166,6 +195,7 @@ export interface Batch {
     totalSellSar: number;
     totalSellYer: number;
     totalCostSar: number;
+    totalShippingSar?: number;
     netProfitSar: number;
     netProfitYer: number;
   };
@@ -178,6 +208,7 @@ export interface SettingsMap {
   shein_commission_type: string;
   shein_commission_value: string;
   shein_shipping_per_item_sar: string;
+  include_shipping_in_profit?: string;
   round_yer_to: string;
   default_display_currency: string;
   bot_mode: 'auto' | 'approve' | 'manual';
@@ -188,6 +219,25 @@ export interface SettingsMap {
   gemini_api_key: string;
   gemini_model: string;
   bot_greeting: string;
+}
+
+export interface BackupTotalsSummary {
+  confirmedOrdersCount: number;
+  totalSellSar: number;
+  totalSellYer: number;
+  totalPaidSar: number;
+  totalPaidYer: number;
+  totalRemainingSar: number;
+  totalRemainingYer: number;
+}
+
+export interface AutoBackupEntry {
+  id: string;
+  filename?: string;
+  kind: 'daily' | 'pre_restore';
+  exportedAt: string;
+  counts: Record<string, number>;
+  totals?: BackupTotalsSummary;
 }
 
 export interface DashboardData {
@@ -211,6 +261,7 @@ export interface DashboardData {
     totalRevenueSar: number;
     totalRevenueYer: number;
     totalCostSar: number;
+    totalShippingSar?: number;
     totalProfitSar: number;
     totalProfitYer: number;
     totalPaidSar: number;

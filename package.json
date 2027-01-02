@@ -1,7 +1,7 @@
 {
   "name": "my-smart-store",
-  "version": "1.0.0",
-  "description": "متجري الذكي (My Smart Store) — تطبيق وبوت واتساب ذكي لإدارة طلبات شي إن وتجار الأدوات المنزلية والتجميل بالريال السعودي واليمني",
+  "version": "2.0.0",
+  "description": "متجري الذكي (My Smart Store) — النسخة الرسمية 2.0 لإدارة طلبات شي إن والتجار والمبيعات عبر واتساب بالريال السعودي واليمني",
   "repository": {
     "type": "git",
     "url": "https://github.com/muheialdain-cyber/My-Smart-Store.git"
@@ -13,10 +13,16 @@
     "typecheck": "tsc --noEmit",
     "build": "vite build",
     "start": "node server/index.mjs",
+    "test:e2e": "node scripts/test-e2e.mjs",
+    "test:phase1": "node scripts/test-phase1.mjs",
     "analyze:chat": "node scripts/import-whatsapp-chat.mjs",
     "sync": "powershell -ExecutionPolicy Bypass -File scripts/sync-to-github.ps1"
   },
   "dependencies": {
+    "@capacitor-community/sqlite": "7.0.3",
+    "@capacitor/core": "7.6.11",
+    "@capacitor/filesystem": "7.1.9",
+    "@capacitor/share": "7.0.4",
     "@google/genai": "^3.8.0",
     "@whiskeysockets/baileys": "^6.7.16",
     "cheerio": "^1.0.0",
@@ -31,6 +37,8 @@
     "react-dom": "^19.0.0"
   },
   "devDependencies": {
+    "@capacitor/android": "7.6.11",
+    "@capacitor/cli": "7.6.11",
     "@tailwindcss/vite": "^4.0.9",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",

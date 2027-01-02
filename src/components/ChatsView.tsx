@@ -158,20 +158,45 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
     }
   }, [messages.length, selectedId]);
 
+  const [sendFeedback, setSendFeedback] = useState<string>('');
+  const [retryingId, setRetryingId] = useState<number | null>(null);
+
   async function handleSendManual(e: React.FormEvent) {
     e.preventDefault();
     if (!selectedId || !replyText.trim()) return;
     const text = replyText.trim();
     setSending(true);
+    setSendFeedback('');
     try {
       const res = await apiFetch(`/api/chats/${selectedId}/send`, {
         method: 'POST',
         body: JSON.stringify({ body: text }),
       });
       setReplyText('');
-      if (!res?.delivery?.delivered && activeCustomer?.phone) {
-        openWhatsAppDirect(activeCustomer.phone, text);
+      if (!res?.delivery?.delivered) {
+        setSendFeedback('تعذر الإرسال المباشر لأن واتساب غير متصل حالياً — يمكنك الضغط على «إعادة الإرسال» أو «فتح في واتساب يدوياً» أسفل الرسالة.');
       }
+      await loadThread(selectedId);
+      await loadChats();
+    } catch (err: any) {
+      setSendFeedback(err?.message || 'فشل إرسال الرسالة');
+    } finally {
+      setSending(false);
+    }
+  }
+
+  async function handleSendViaWhatsAppApp() {
+    if (!selectedId || !replyText.trim() || !activeCustomer?.phone) return;
+    const text = replyText.trim();
+    setSending(true);
+    setSendFeedback('');
+    try {
+      await apiFetch(`/api/chats/${selectedId}/send`, {
+        method: 'POST',
+        body: JSON.stringify({ body: text, manualLaunch: true }),
+      });
+      setReplyText('');
+      openWhatsAppDirect(activeCustomer.phone, text);
       await loadThread(selectedId);
       await loadChats();
     } finally {
@@ -179,18 +204,39 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
     }
   }
 
-  async function handleApproveDraft(msgId: number) {
+  async function handleApproveDraft(msgId: number, manualLaunch = false) {
+    setSendFeedback('');
     const finalBody = draftEdits[msgId] ?? messages.find((m) => m.id === msgId)?.body ?? '';
     const res = await apiFetch(`/api/messages/${msgId}/approve`, {
       method: 'POST',
-      body: JSON.stringify({ body: finalBody }),
+      body: JSON.stringify({ body: finalBody, manualLaunch }),
     });
-    if (!res?.delivery?.delivered && activeCustomer?.phone && finalBody) {
+    if (manualLaunch && activeCustomer?.phone && finalBody) {
       openWhatsAppDirect(activeCustomer.phone, finalBody);
+    } else if (!res?.delivery?.delivered) {
+      setSendFeedback('فشل الإرسال المباشر لعدم اتصال واتساب — بقيت الرسالة ظاهرة مع زر «إعادة الإرسال».');
     }
     if (selectedId) await loadThread(selectedId);
     await loadChats();
     onGlobalRefresh();
+  }
+
+  async function handleRetryMessage(msgId: number) {
+    setRetryingId(msgId);
+    setSendFeedback('');
+    try {
+      const res = await apiFetch(`/api/messages/${msgId}/retry`, { method: 'POST' });
+      if (!res?.delivery?.delivered) {
+        setSendFeedback(res?.delivery?.error || 'لا يزال واتساب غير متصل — تحقق من حالة الربط ثم أعد المحاولة.');
+      }
+      if (selectedId) await loadThread(selectedId);
+      await loadChats();
+      onGlobalRefresh();
+    } catch (err: any) {
+      setSendFeedback(err?.message || 'فشلت إعادة الإرسال');
+    } finally {
+      setRetryingId(null);
+    }
   }
 
   async function handleRejectDraft(msgId: number) {
@@ -598,10 +644,10 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
                       </div>
                     </div>
                     <div className="text-xs text-slate-500 truncate mt-0.5">
-                      {c.last_message || c.phone}
+                      {c.last_message || c.phone || 'محادثة واتساب'}
                     </div>
                     <div className="flex items-center gap-2 mt-1 text-[10px] text-slate-400">
-                      <span>{c.phone}</span>
+                      <span>{c.phone || 'بدون رقم ظاهر بعد'}</span>
                       {Number(c.total_messages || 0) > 0 && <span>• {c.total_messages} رسالة</span>}
                       {cType === 'customer' && !c.ai_enabled && <span className="text-amber-600 font-bold">• البوت متوقف</span>}
                     </div>
@@ -652,7 +698,7 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
                         </span>
                       </div>
                       <div className="text-xs text-slate-500">
-                        {activeCustomer.phone}
+                        {activeCustomer.phone || 'رقم الهاتف غير ظاهر بعد من واتساب'}
                         {(activeCustomer.contact_type || 'customer') === 'customer' && (
                           <>
                             {' '}• السلة: {activeCustomer.totals?.confirmed_count || 0} قطع • المتبقي:{' '}
@@ -958,14 +1004,24 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
                               onChange={(e) => setDraftEdits((prev) => ({ ...prev, [m.id]: e.target.value }))}
                               className="w-full bg-white border border-amber-200 rounded-xl p-2.5 text-sm leading-relaxed focus:outline-none focus:ring-2 focus:ring-amber-400"
                             />
-                            <div className="flex items-center gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
                               <button
-                                onClick={() => handleApproveDraft(m.id)}
-                                className="flex-1 flex items-center justify-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white py-2 rounded-xl text-xs font-bold cursor-pointer"
+                                onClick={() => handleApproveDraft(m.id, false)}
+                                className="flex-1 flex items-center justify-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white py-2 px-3 rounded-xl text-xs font-bold cursor-pointer"
                               >
                                 <Check className="w-4 h-4" />
                                 اعتماد وإرسال للزبونة
                               </button>
+                              {activeCustomer.phone && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleApproveDraft(m.id, true)}
+                                  className="px-3 py-2 bg-white border border-emerald-300 text-emerald-800 hover:bg-emerald-50 rounded-xl text-xs font-bold cursor-pointer"
+                                  title="فتح في واتساب لإرسالها يدوياً"
+                                >
+                                  إرسال يدوي بواتساب
+                                </button>
+                              )}
                               <button
                                 onClick={() => handleRejectDraft(m.id)}
                                 className="px-3 py-2 bg-white border border-red-200 text-red-600 hover:bg-red-50 rounded-xl text-xs font-bold cursor-pointer"
@@ -977,6 +1033,41 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
                         ) : (
                           <>
                             <div className="text-sm whitespace-pre-line leading-relaxed">{m.body}</div>
+                            {!isIn && (
+                              <div className="mt-2 pt-1.5 border-t border-white/20 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                                <span className="font-bold">
+                                  {m.status === 'pending' && '⏳ قيد الإرسال...'}
+                                  {m.status === 'sent' && '✓ مرسلة'}
+                                  {m.status === 'delivered' && '✓✓ وصلت'}
+                                  {m.status === 'read' && '✓✓ مقروءة'}
+                                  {m.status === 'manual_pending' && '⏳ بانتظار الإرسال اليدوي في واتساب'}
+                                  {m.status === 'failed' && `⚠️ فشل الإرسال${m.send_error ? ` (${m.send_error})` : ''}`}
+                                </span>
+
+                                {(m.status === 'failed' || m.status === 'manual_pending') && (
+                                  <div className="flex items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      disabled={retryingId === m.id}
+                                      onClick={() => handleRetryMessage(m.id)}
+                                      className="inline-flex items-center gap-1 bg-white text-rose-700 hover:bg-rose-50 px-2.5 py-1 rounded-lg text-[11px] font-extrabold cursor-pointer disabled:opacity-50"
+                                    >
+                                      <RefreshCw className={`w-3 h-3 ${retryingId === m.id ? 'animate-spin' : ''}`} />
+                                      إعادة الإرسال
+                                    </button>
+                                    {activeCustomer.phone && (
+                                      <button
+                                        type="button"
+                                        onClick={() => openWhatsAppDirect(activeCustomer.phone, m.body)}
+                                        className="inline-flex items-center gap-1 bg-emerald-900/40 hover:bg-emerald-900/60 text-white px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer"
+                                      >
+                                        فتح في واتساب
+                                      </button>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            )}
                             {isEdited && m.original_body && (
                               <div className="mt-1.5 pt-1.5 border-t border-black/10 text-[11px]">
                                 <button
@@ -1004,6 +1095,15 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
                 <div ref={endRef} />
               </div>
 
+              {sendFeedback && (
+                <div className="px-3.5 py-2 bg-amber-50 border-t border-amber-200 text-amber-950 text-xs font-bold flex items-center justify-between gap-2">
+                  <span>{sendFeedback}</span>
+                  <button type="button" onClick={() => setSendFeedback('')} className="cursor-pointer opacity-70 hover:opacity-100">
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              )}
+
               {/* Manual Reply Bar */}
               <form onSubmit={handleSendManual} className="p-3 bg-white border-t border-slate-200 flex items-center gap-2">
                 <input
@@ -1021,6 +1121,17 @@ export default function ChatsView({ onGlobalRefresh }: Props) {
                   <Send className="w-4 h-4" />
                   إرسال
                 </button>
+                {activeCustomer.phone && (
+                  <button
+                    type="button"
+                    disabled={sending || !replyText.trim()}
+                    onClick={handleSendViaWhatsAppApp}
+                    className="bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 px-3 py-2.5 rounded-xl text-xs font-bold disabled:opacity-40 cursor-pointer shrink-0"
+                    title="فتح الرسالة في واتساب لإرسالها يدوياً"
+                  >
+                    يدوي بواتساب
+                  </button>
+                )}
               </form>
             </>
           )}

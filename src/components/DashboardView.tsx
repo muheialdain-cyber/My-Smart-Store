@@ -32,6 +32,8 @@ export default function DashboardView({ data, onRefresh, onNavigate, onOpenDownl
   const [busyId, setBusyId] = useState<number | null>(null);
   const [copied, setCopied] = useState(false);
 
+  const [actionNotice, setActionNotice] = useState<{ type: 'ok' | 'warn' | 'err'; text: string } | null>(null);
+
   if (!data) {
     return (
       <div className="p-8 text-center text-slate-400">جاري تحميل لوحة التحكم...</div>
@@ -52,9 +54,20 @@ export default function DashboardView({ data, onRefresh, onNavigate, onOpenDownl
 
   async function handleApproveDraft(id: number) {
     setBusyId(id);
+    setActionNotice(null);
     try {
-      await apiFetch(`/api/messages/${id}/approve`, { method: 'POST', body: JSON.stringify({}) });
+      const res = await apiFetch(`/api/messages/${id}/approve`, { method: 'POST', body: JSON.stringify({}) });
+      if (res?.delivery?.delivered) {
+        setActionNotice({ type: 'ok', text: 'تم إرسال الرد عبر واتساب بنجاح ✓' });
+      } else {
+        setActionNotice({
+          type: 'warn',
+          text: 'فشل الإرسال المباشر لأن واتساب غير متصل حالياً — بقيت الرسالة محفوظة في المحادثة لإعادة الإرسال فور الاتصال.',
+        });
+      }
       onRefresh();
+    } catch (err: any) {
+      setActionNotice({ type: 'err', text: err?.message || 'تعذر اعتماد وإرسال الرد' });
     } finally {
       setBusyId(null);
     }
@@ -62,9 +75,12 @@ export default function DashboardView({ data, onRefresh, onNavigate, onOpenDownl
 
   async function handleRejectDraft(id: number) {
     setBusyId(id);
+    setActionNotice(null);
     try {
       await apiFetch(`/api/messages/${id}/reject`, { method: 'POST' });
       onRefresh();
+    } catch (err: any) {
+      setActionNotice({ type: 'err', text: err?.message || 'تعذر إلغاء المسودة' });
     } finally {
       setBusyId(null);
     }
@@ -180,7 +196,8 @@ export default function DashboardView({ data, onRefresh, onNavigate, onOpenDownl
           <div className="text-2xl font-extrabold text-emerald-700">{fmtSar(stats.totalProfitSar)}</div>
           <div className="text-sm font-bold text-emerald-600 mt-0.5">{fmtYer(stats.totalProfitYer)}</div>
           <div className="text-xs text-slate-400 mt-2">
-            تكلفة الشراء: {fmtSar(stats.totalCostSar)} • {stats.batchesCount} دفعات
+            تكلفة الشراء: {fmtSar(stats.totalCostSar)}
+            {typeof stats.totalShippingSar === 'number' ? ` • الشحن المحصّل (منفصل): ${fmtSar(stats.totalShippingSar)}` : ''} • {stats.batchesCount} دفعات
           </div>
         </div>
 
@@ -242,6 +259,23 @@ export default function DashboardView({ data, onRefresh, onNavigate, onOpenDownl
               فتح كل المحادثات ←
             </button>
           </div>
+
+          {actionNotice && (
+            <div
+              className={`mb-4 p-3 rounded-xl border text-xs font-bold flex items-center justify-between gap-2 ${
+                actionNotice.type === 'ok'
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                  : actionNotice.type === 'warn'
+                  ? 'bg-amber-50 border-amber-200 text-amber-950'
+                  : 'bg-red-50 border-red-200 text-red-900'
+              }`}
+            >
+              <span>{actionNotice.text}</span>
+              <button type="button" onClick={() => setActionNotice(null)} className="cursor-pointer opacity-70 hover:opacity-100">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
 
           {recentDrafts.length === 0 ? (
             <div className="text-center py-10 bg-slate-50 rounded-xl border border-dashed border-slate-200">

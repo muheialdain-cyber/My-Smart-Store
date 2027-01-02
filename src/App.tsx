@@ -15,11 +15,13 @@ import {
   X,
   Download,
   Smartphone,
+  RefreshCw,
+  AlertTriangle,
 } from 'lucide-react';
 import { DashboardData } from './types';
-import { apiFetch } from './api';
+import { apiFetch, isPureLocalRuntime } from './api';
 import { isNativeAndroid, startNativeIncomingBridge } from './nativeWhatsApp';
-import { ingestIncomingPhoneMessage } from './demoStore';
+import { ingestIncomingPhoneMessage, runDailyAutoBackup } from './demoStore';
 import DashboardView from './components/DashboardView';
 import ChatsView from './components/ChatsView';
 import CustomersView from './components/CustomersView';
@@ -29,10 +31,11 @@ import BatchesView from './components/BatchesView';
 import SorterView from './components/SorterView';
 import SettingsView from './components/SettingsView';
 import DownloadModal from './components/DownloadModal';
+import WelcomeMigrationModal, { WELCOME_DONE_KEY } from './components/WelcomeMigrationModal';
 
 const NAV_ITEMS = [
   { id: 'dashboard', label: 'الرئيسية', icon: LayoutDashboard },
-  { id: 'chats', label: 'محادثات البوت', icon: MessageSquare },
+  { id: 'chats', label: 'المحادثات والأرشيف', icon: MessageSquare },
   { id: 'customers', label: 'سلال الزبونات والفواتير', icon: Users },
   { id: 'shein', label: 'تسعير شي إن (الأحمر)', icon: Calculator },
   { id: 'catalog', label: 'كتالوج التجار المحليين', icon: Store },
@@ -47,6 +50,9 @@ export default function App() {
   const [mobileMenu, setMobileMenu] = useState(false);
   const [installPrompt, setInstallPrompt] = useState<any>(null);
   const [showDownloadModal, setShowDownloadModal] = useState(false);
+  const [showWelcomeModal, setShowWelcomeModal] = useState(false);
+  const [welcomeChecked, setWelcomeChecked] = useState(false);
+  const [serverOfflineMsg, setServerOfflineMsg] = useState('');
 
   const isInstalledApp =
     typeof window !== 'undefined' &&
@@ -63,6 +69,19 @@ export default function App() {
     return () => window.removeEventListener('beforeinstallprompt', handler);
   }, []);
 
+  useEffect(() => {
+    const onConn = (e: Event) => {
+      const detail = (e as CustomEvent)?.detail;
+      if (detail?.offline) {
+        setServerOfflineMsg(detail.message || 'انقطع الاتصال بالخادم — تحقق من الشبكة أو اضغط لإعادة المحاولة');
+      } else {
+        setServerOfflineMsg('');
+      }
+    };
+    window.addEventListener('mss:server-connection', onConn);
+    return () => window.removeEventListener('mss:server-connection', onConn);
+  }, []);
+
   async function handlePwaInstall() {
     if (!installPrompt) return;
     installPrompt.prompt();
@@ -74,13 +93,31 @@ export default function App() {
     try {
       const data = await apiFetch<DashboardData>('/api/dashboard');
       setDashboard(data);
-    } catch (err) {
-      console.error('Dashboard load failed:', err);
+      setServerOfflineMsg('');
+
+      if (!welcomeChecked) {
+        setWelcomeChecked(true);
+        try {
+          const alreadyDone = localStorage.getItem(WELCOME_DONE_KEY) === '1';
+          if (!alreadyDone && data.stats.customersCount === 0 && (data.stats.totalPieces || 0) === 0) {
+            setShowWelcomeModal(true);
+          }
+        } catch {
+          // ignore
+        }
+      }
+    } catch (err: any) {
+      if (!isPureLocalRuntime()) {
+        setServerOfflineMsg(err?.message || 'انقطع الاتصال بالخادم — لم يتم فقدان أي بيانات');
+      }
     }
   }
 
   useEffect(() => {
     refreshDashboard();
+    if (isPureLocalRuntime()) {
+      runDailyAutoBackup().catch(() => {});
+    }
     const interval = setInterval(refreshDashboard, 8000);
     const stopNative = isNativeAndroid()
       ? startNativeIncomingBridge(async (msg) => {
@@ -102,8 +139,7 @@ export default function App() {
 
   const pendingDrafts = dashboard?.stats.pendingDrafts || 0;
   const awaitingSort = dashboard?.stats.awaitingSort || 0;
-  const isConnected =
-    dashboard?.whatsapp.status === 'connected' || Boolean(dashboard?.whatsapp.notificationGranted);
+  const isConnected = dashboard?.whatsapp.status === 'connected';
 
   return (
     <div className="min-h-screen flex bg-[#faf8f7] text-slate-900">
@@ -111,12 +147,12 @@ export default function App() {
       <aside className="hidden lg:flex lg:flex-col w-68 bg-white border-l border-slate-200/80 shadow-xs shrink-0 no-print">
         <div className="p-5 border-b border-slate-100">
           <div className="flex items-center gap-2.5">
-            <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-rose-500 to-pink-600 text-white flex items-center justify-center shadow-md shadow-rose-200">
+            <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-teal-700 to-rose-600 text-white flex items-center justify-center shadow-md shadow-rose-200">
               <Sparkles className="w-5 h-5" />
             </div>
             <div>
               <div className="font-extrabold text-base text-slate-900 leading-tight">متجري الذكي</div>
-              <div className="text-[11px] font-semibold text-rose-600">إدارة شي إن والتجار وواتساب</div>
+              <div className="text-[11px] font-semibold text-rose-600">الإصدار الرسمي 2.0</div>
             </div>
           </div>
         </div>
@@ -160,7 +196,6 @@ export default function App() {
           })}
         </nav>
 
-        {/* Direct App Download + Connection footer */}
         <div className="p-4 border-t border-slate-100 space-y-2">
           {!isInstalledApp && (
             <button
@@ -192,7 +227,13 @@ export default function App() {
           >
             <span className="flex items-center gap-2">
               {isConnected ? <Wifi className="w-4 h-4 text-emerald-600" /> : <WifiOff className="w-4 h-4 text-slate-400" />}
-              <span>{isConnected ? 'واتساب متصل ويعمل' : 'ربط واتساب'}</span>
+              <span>
+                {isConnected
+                  ? 'واتساب متصل ويعمل'
+                  : dashboard?.whatsapp.status === 'reconnecting'
+                  ? 'يعيد الاتصال بواتساب...'
+                  : 'ربط واتساب'}
+              </span>
             </span>
           </button>
         </div>
@@ -203,7 +244,7 @@ export default function App() {
         {/* Mobile Header */}
         <header className="lg:hidden bg-white border-b border-slate-200 px-4 py-3 flex items-center justify-between sticky top-0 z-30 no-print">
           <div className="flex items-center gap-2">
-            <div className="w-8 h-8 rounded-xl bg-rose-600 text-white flex items-center justify-center">
+            <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-teal-700 to-rose-600 text-white flex items-center justify-center">
               <Sparkles className="w-4 h-4" />
             </div>
             <span className="font-extrabold text-sm">متجري الذكي</span>
@@ -226,6 +267,24 @@ export default function App() {
             </button>
           </div>
         </header>
+
+        {/* P1-D8: Explicit Server Disconnection Banner (never switches silently to empty local store!) */}
+        {serverOfflineMsg && (
+          <div className="bg-red-600 text-white px-4 py-2.5 text-xs font-bold flex flex-wrap items-center justify-between gap-2 no-print">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>{serverOfflineMsg}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => refreshDashboard()}
+              className="inline-flex items-center gap-1 bg-white text-red-700 hover:bg-red-50 px-3 py-1 rounded-lg font-extrabold cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              إعادة المحاولة
+            </button>
+          </div>
+        )}
 
         {/* Mobile Drawer */}
         {mobileMenu && (
@@ -263,17 +322,24 @@ export default function App() {
           {tab === 'catalog' && <CatalogView onGlobalRefresh={refreshDashboard} />}
           {tab === 'batches' && <BatchesView onGlobalRefresh={refreshDashboard} />}
           {tab === 'sorter' && <SorterView onGlobalRefresh={refreshDashboard} />}
-          {tab === 'settings' && <SettingsView onGlobalRefresh={refreshDashboard} />}
+          {tab === 'settings' && (
+            <SettingsView
+              onGlobalRefresh={refreshDashboard}
+              onOpenMigrationWizard={() => setShowWelcomeModal(true)}
+            />
+          )}
         </main>
       </div>
+
       {/* Native-style Mobile Bottom Navigation Bar */}
-      <nav className="lg:hidden fixed bottom-0 inset-x-0 bg-white/95 backdrop-blur border-t border-slate-200 z-40 px-1 py-1.5 grid grid-cols-5 gap-1 no-print">
+      <nav className="lg:hidden fixed bottom-0 inset-x-0 bg-white/95 backdrop-blur border-t border-slate-200 z-40 px-1 py-1.5 grid grid-cols-6 gap-0.5 no-print">
         {[
           { id: 'dashboard', label: 'الرئيسية', icon: LayoutDashboard },
+          { id: 'chats', label: 'المحادثات', icon: MessageSquare },
           { id: 'customers', label: 'الزبونات', icon: Users },
           { id: 'shein', label: 'شي إن', icon: Calculator },
           { id: 'sorter', label: 'الفرز', icon: ScanLine },
-          { id: 'settings', label: 'واتساب', icon: Settings },
+          { id: 'settings', label: 'الإعدادات', icon: Settings },
         ].map((item) => {
           const Icon = item.icon;
           const active = tab === item.id;
@@ -285,7 +351,7 @@ export default function App() {
                 active ? 'text-rose-600 bg-rose-50' : 'text-slate-500'
               }`}
             >
-              <Icon className="w-5 h-5 mb-0.5" />
+              <Icon className="w-4 h-4 mb-0.5" />
               <span>{item.label}</span>
             </button>
           );
@@ -297,6 +363,13 @@ export default function App() {
         onClose={() => setShowDownloadModal(false)}
         canInstallPwa={Boolean(installPrompt)}
         onInstallPwa={handlePwaInstall}
+      />
+
+      <WelcomeMigrationModal
+        open={showWelcomeModal}
+        dashboard={dashboard}
+        onClose={() => setShowWelcomeModal(false)}
+        onCompleted={refreshDashboard}
       />
     </div>
   );

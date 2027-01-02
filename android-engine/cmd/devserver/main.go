@@ -1,7 +1,6 @@
 // Local desktop harness for the embedded Android WhatsApp engine.
-// Lets developers (and CI) run the exact same engine used inside the APK on any PC:
 //
-//   cd android-engine && go run ./cmd/devserver -data ./.devdata -port 18456
+//   cd android-engine && go run ./cmd/devserver -data ./.devdata -port 18457
 package main
 
 import (
@@ -16,10 +15,11 @@ import (
 
 func main() {
 	dataDir := flag.String("data", "./.devdata", "engine data directory")
-	port := flag.Int("port", 18456, "local HTTP port")
+	port := flag.Int("port", 18457, "local HTTP port")
+	token := flag.String("token", "", "optional local auth token")
 	flag.Parse()
 
-	if errMsg := waengine.StartServer(*dataDir, int32(*port)); errMsg != "" {
+	if errMsg := waengine.StartServer(*dataDir, int32(*port), *token); errMsg != "" {
 		fmt.Fprintln(os.Stderr, "engine failed:", errMsg)
 		os.Exit(1)
 	}

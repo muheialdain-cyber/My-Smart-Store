@@ -1,4 +1,4 @@
-package com.mysmartstore.app;
+package com.mysmartstore.official;
 
 import android.Manifest;
 import android.content.Intent;
@@ -23,7 +23,6 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(NativeWhatsAppPlugin.class);
         super.onCreate(savedInstanceState);
 
-        // Request Camera + Notification permissions smoothly
         List<String> needed = new ArrayList<>();
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
                 != PackageManager.PERMISSION_GRANTED) {
@@ -38,7 +37,7 @@ public class MainActivity extends BridgeActivity {
             ActivityCompat.requestPermissions(this, needed.toArray(new String[0]), 101);
         }
 
-        // Start embedded native whatsmeow engine service so 127.0.0.1:18456 is warm immediately
+        // Start embedded native whatsmeow engine service on port 18457
         try {
             Intent svc = new Intent(this, WhatsAppForegroundService.class);
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
